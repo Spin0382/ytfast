@@ -13,7 +13,7 @@ use super::{
     ReleaseInfo, Version,
 };
 
-const LATEST_RELEASE_API: &str = "https://api.github.com/repos/bcosta19/youtfast/releases/latest";
+const LATEST_RELEASE_API: &str = "https://api.github.com/repos/Spin0382/ytfast/releases/latest";
 
 const MAX_API_BYTES: usize = 256 * 1024;
 pub(super) const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
