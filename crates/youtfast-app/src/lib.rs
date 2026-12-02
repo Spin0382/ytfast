@@ -20,7 +20,8 @@ use youtfast_core::model::{
 use youtfast_core::util;
 use youtfast_desktop::instance::{self, Queue as RemoteQueue};
 use youtfast_logic::alerts;
-use youtfast_mpv::{self as mpv, Mpv, NativeDisplay, VideoSurface};
+use youtfast_logic::warm_pool::{SlotKind, WarmPool};
+use youtfast_mpv::{self as mpv, GetProcAddress, Mpv, NativeDisplay, VideoSurface};
 use youtfast_storage::account;
 use youtfast_storage::library::{Account, DevicePlaylist, Import, Library};
 use youtfast_storage::paths::Dirs;
@@ -140,7 +141,7 @@ pub enum SyncStatus {
 /// What the views draw from.
 #[derive(Default)]
 pub struct State {
-    pub video_tabs: youtfast_logic::video_tabs::VideoTabs<PlayingContext>,
+    pub video_tabs: youtfast_logic::video_tabs::VideoTabs<TabSnapshot>,
     pub cast: cast::State,
     pub view: View,
     /// The search field's text.
@@ -356,6 +357,8 @@ pub struct State {
     pub autoplay: Option<(Video, Instant)>,
     /// SponsorBlock's segments of the video being watched.
     pub segments: Vec<Segment>,
+    /// Whether SponsorBlock already answered for the video being watched.
+    pub segments_loaded: bool,
     /// The segments already skipped (or whose auto-mute was manually
     /// overridden), by index: seeking back into a skipped segment plays it.
     pub skipped: HashSet<usize>,
@@ -377,6 +380,10 @@ pub struct State {
     pub pip_bridge: player::PipBridge,
     /// A return from the mini player reveals the inline video again.
     pub watch_scroll_to_video: bool,
+    /// Vertical scroll offset of the watch page, kept for inactive tab snapshots.
+    pub watch_scroll_offset: f32,
+    /// One-shot vertical scroll offset to restore when returning to a tab.
+    pub watch_restore_scroll: Option<f32>,
     pub playback_loop: bool,
     pub extras: Fetch<youtfast_youtube::extras::Extras>,
     pub transcript_open: bool,
@@ -419,6 +426,10 @@ pub enum PlaylistAdvance {
     Autoplay,
 }
 
+/// Maximum number of top-level comments kept in an inactive tab snapshot so
+/// stashed watch pages stay bounded in memory.
+pub(crate) const TAB_STASH_COMMENTS_MAX: usize = 100;
+
 /// What a video tab plays from: its list (Up next) and, from a playlist, the
 /// playlist and its next page. Kept by the tab while another tab plays.
 #[derive(Debug, Default)]
@@ -426,6 +437,79 @@ pub struct PlayingContext {
     up_next: Vec<Video>,
     playlist: Option<String>,
     more: Option<innertube::More>,
+}
+
+/// Playback position and local controls remembered for an inactive video tab.
+#[derive(Debug, Default)]
+pub struct PlaybackSnapshot {
+    pub(crate) position: Option<f64>,
+    pub(crate) paused: bool,
+    pub(crate) audio_only: bool,
+    pub(crate) manual_speed: Option<f64>,
+}
+
+/// Watch-page panes and UI state kept for an inactive video tab.
+#[derive(Debug, Default)]
+pub struct WatchSnapshot {
+    pub(crate) details: Option<Details>,
+    pub(crate) comments: Option<Vec<CommentRow>>,
+    pub(crate) comments_next: Option<String>,
+    pub(crate) comments_visitor_data: Option<String>,
+    pub(crate) comment_pages: HashMap<String, String>,
+    pub(crate) replies: HashMap<String, Fetch<Vec<CommentRow>>>,
+    pub(crate) description_open: bool,
+    pub(crate) comments_open: HashSet<String>,
+    pub(crate) segments: Vec<Segment>,
+    pub(crate) skipped: HashSet<usize>,
+    pub(crate) segments_loaded: bool,
+    pub(crate) resolutions: Vec<Resolution>,
+    pub(crate) scroll_offset: f32,
+}
+
+/// In-memory extracted stream URLs scoped to the quality and mode they were
+/// fetched for. Dropped when the tab closes, the account changes, or playback
+/// falls back to yt-dlp.
+#[derive(Clone, Debug)]
+pub struct CachedStreams {
+    pub(crate) streams: ytdlp::StreamUrls,
+    pub(crate) quality: Quality,
+    pub(crate) audio_only: bool,
+}
+
+impl CachedStreams {
+    /// Whether these cached streams match the requested playback mode and have
+    /// enough lifetime left before YouTube's signed expiry.
+    pub(crate) fn matches(&self, quality: Quality, audio_only: bool, now: i64) -> bool {
+        self.audio_only == audio_only
+            && (audio_only || self.quality == quality)
+            && self.streams.is_fresh(now)
+    }
+}
+
+/// State stashed by a video tab while another tab plays.
+#[derive(Debug, Default)]
+pub struct TabSnapshot {
+    pub(crate) playing: PlayingContext,
+    pub(crate) playback: PlaybackSnapshot,
+    pub(crate) watch: WatchSnapshot,
+    pub(crate) cached_streams: Option<CachedStreams>,
+}
+
+impl TabSnapshot {
+    /// Drops account-scoped fields when the active YouTube session changes
+    /// while preserving device-local playback position and scroll state.
+    pub(crate) fn clear_account_data(&mut self) {
+        self.playing.playlist = None;
+        self.playing.more = None;
+        self.watch.details = None;
+        self.watch.comments = None;
+        self.watch.comments_next = None;
+        self.watch.comments_visitor_data = None;
+        self.watch.comment_pages.clear();
+        self.watch.replies.clear();
+        self.watch.comments_open.clear();
+        self.cached_streams = None;
+    }
 }
 
 /// Which page of the player's menu is open.
@@ -1253,7 +1337,23 @@ pub struct App {
     dirs: Dirs,
     /// `None` when mpv could not start; `state.player_error` says why.
     player: Option<Mpv>,
+    /// Bounded LRU pool of inactive warm/idle `(Mpv, VideoSurface)` slots
+    /// (`capacity = 2`, so `K = 3` total players with the active slot).
+    warm_pool: WarmPool<watch::WarmSlot>,
+    /// Browser/profile for signed-in retries, independent of the active slot.
+    playback_browser: Option<String>,
+    /// Monotonic epoch for warm-slot LRU and idle-TTL timing.
+    started_at: Instant,
+    /// OpenGL loader & native display handle saved for lazily creating warm slots.
+    gl_proc_address: Option<GetProcAddress>,
+    native_display: NativeDisplay,
     playback_request: Option<watch::PlaybackRequest>,
+    /// In-memory direct stream URLs for the active video, moved into its tab
+    /// snapshot when switching away.
+    active_streams: Option<CachedStreams>,
+    /// When the active load bypassed yt-dlp with cached stream URLs, holds the
+    /// parameters needed to retry transparently through yt-dlp on failure.
+    direct_fallback: Option<watch::DirectFallback>,
     playback_deferred: bool,
     bot_checked_videos: HashSet<String>,
     surface: Option<VideoSurface>,
@@ -1394,6 +1494,8 @@ impl App {
             ..State::default()
         };
         state.refresh_sync_addresses();
+        let gl_proc_address = cc.get_proc_address.clone();
+        let native_display = native_display(cc);
         let (player, surface) = match Mpv::new(
             ctx,
             state.settings.quality.limit(),
@@ -1405,11 +1507,11 @@ impl App {
                 if let Err(error) = player.set_buffer_limits(ahead, back) {
                     log::warn!("could not apply playback buffer limits: {error}");
                 }
-                let surface = cc.get_proc_address.clone().map(|get_proc_address| {
+                let surface = gl_proc_address.clone().map(|get_proc_address| {
                     VideoSurface::new(
                         player.handle(),
                         get_proc_address,
-                        native_display(cc),
+                        native_display,
                         ctx.clone(),
                     )
                 });
@@ -1430,6 +1532,11 @@ impl App {
             backend,
             dirs,
             player,
+            warm_pool: WarmPool::new(watch::MAX_WARM_SLOTS),
+            playback_browser: None,
+            started_at: Instant::now(),
+            gl_proc_address,
+            native_display,
             surface,
             generation: 0,
             cast_worker: None,
@@ -1440,6 +1547,8 @@ impl App {
             details_generation: 0,
             playing_generation: 0,
             playback_request: None,
+            active_streams: None,
+            direct_fallback: None,
             playback_deferred: false,
             bot_checked_videos: HashSet::new(),
             playback_report: history_sync::PlaybackReport::default(),
@@ -2688,6 +2797,11 @@ impl eframe::App for App {
         {
             surface.release_if_idle(ui);
         }
+        for (kind, slot) in self.warm_pool.slots_mut() {
+            if matches!(kind, SlotKind::Idle) {
+                slot.release_if_idle(ui);
+            }
+        }
         self.theme_transition.paint(ui.ctx());
         let ctx = ui.ctx().clone();
         for action in actions {
@@ -2717,6 +2831,10 @@ impl eframe::App for App {
             surface.destroy(gl);
         }
         self.player = None;
+        let warm_pool = std::mem::replace(&mut self.warm_pool, WarmPool::new(0));
+        for slot in warm_pool.into_slots() {
+            slot.destroy(gl);
+        }
         if !self.update_dispatched {
             self.update_dispatched = true;
             if let Some(pending) = self.pending_update.take() {
@@ -2763,3 +2881,5 @@ pub mod player;
 mod themes;
 mod video_actions;
 mod watch;
+#[cfg(test)]
+mod watch_bench;

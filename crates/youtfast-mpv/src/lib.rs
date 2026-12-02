@@ -20,7 +20,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub use memory::configure_allocator;
-pub use render::{NativeDisplay, VideoSurface};
+pub use render::{GetProcAddress, NativeDisplay, VideoSurface};
 
 /// The streams mpv asks yt-dlp for: the best video with the best sound, or
 /// the best single file when a video has no separate streams. "Best" is
@@ -156,6 +156,14 @@ pub struct Status {
     pub muted: bool,
     /// The captions the video offers, as yt-dlp handed them to mpv.
     pub subtitles: Vec<Subtitle>,
+    /// This file bypassed yt-dlp; captions require a reload through the hook.
+    pub direct_stream: bool,
+}
+
+impl Status {
+    pub fn captions_available(&self) -> bool {
+        !self.subtitles.is_empty() || (self.direct_stream && !self.idle)
+    }
 }
 
 /// A captions track of the video playing.
@@ -209,6 +217,16 @@ impl Tracks {
                 .collect(),
         }
     }
+}
+
+/// Pre-extracted direct media stream URLs passed to [`Mpv::load_direct`]
+/// without invoking `ytdl_hook`.
+pub struct DirectLoad<'a> {
+    pub primary_url: &'a str,
+    pub audio_url: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    pub start: Option<f64>,
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -572,6 +590,31 @@ impl Mpv {
         self.cookies_from_browser.is_some()
     }
 
+    /// Whether this player holds a loaded, non-idle media file that can be
+    /// paused in a warm tab slot and resumed immediately.
+    pub fn has_loaded_file(&self) -> bool {
+        self.playback_events.active && self.playback_events.loaded && !self.status.idle
+    }
+
+    /// Whether the active load used the configured browser session.
+    pub fn is_signed_in(&self) -> bool {
+        self.signed_in
+    }
+
+    /// Opens pre-extracted direct stream URLs without invoking `ytdl_hook`.
+    /// Clears any stale `ytdl_hook` JSON so [`Mpv::ytdl_json`] will not report
+    /// the previous video's metadata after this load finishes.
+    pub fn load_direct(&mut self, spec: &DirectLoad<'_>) -> Result<(), Error> {
+        self.current = None;
+        self.signed_in = false;
+        let _ = self.command(&["del", "user-data/mpv/ytdl/json-subprocess-result"]);
+        let options = direct_load_options(spec);
+        self.load_with(spec.primary_url, &options)?;
+        self.status.direct_stream = true;
+        self.status.video_aspect = 0.0;
+        self.set_paused(spec.paused)
+    }
+
     /// Opens a fresh load using the configured browser session when requested.
     pub fn load_with_browser_session(
         &mut self,
@@ -678,6 +721,8 @@ impl Mpv {
         self.at_end = false;
         self.status.idle = true;
         self.status.has_video = false;
+        self.status.direct_stream = false;
+        self.status.subtitles.clear();
         self.status.buffering = true;
         self.status.position = 0.0;
         self.status.duration = 0.0;
@@ -757,6 +802,17 @@ impl Mpv {
             "ytdl-raw-options",
             &raw_options(self.max_resolution, &self.captions),
         )
+    }
+
+    /// Reads tracks after an explicit captions request, independent of when
+    /// the asynchronous track-list observation reaches the caller.
+    pub fn refresh_subtitles(&mut self) {
+        let tracks = self
+            .get_property("track-list")
+            .as_deref()
+            .map(Tracks::from_track_list)
+            .unwrap_or_default();
+        self.status.subtitles = tracks.subtitles;
     }
 
     /// Shows the captions track `id` (from [`Status::subtitles`]), or none.
@@ -1136,6 +1192,25 @@ fn raw_options(resolution: u32, captions: &[String]) -> String {
 fn session_option(browser: &str) -> String {
     let value = format!("cookies-from-browser={browser}");
     format!("ytdl-raw-options-append=%{}%{value}", value.len())
+}
+
+/// Formats per-file `loadfile` options for a direct stream load, length-quoting
+/// URLs and headers with `%<len>%` so commas or `=` inside them stay intact.
+fn direct_load_options(spec: &DirectLoad<'_>) -> String {
+    let mut parts = vec![
+        "ytdl=no".to_owned(),
+        format!("pause={}", if spec.paused { "yes" } else { "no" }),
+    ];
+    if let Some(start) = spec.start.filter(|s| s.is_finite() && *s > 0.0) {
+        parts.push(format!("start={start:.3}"));
+    }
+    if let Some(audio) = spec.audio_url {
+        parts.push(format!("audio-file=%{}%{audio}", audio.len()));
+    }
+    if let Some(ua) = spec.user_agent {
+        parts.push(format!("user-agent=%{}%{ua}", ua.len()));
+    }
+    parts.join(",")
 }
 
 /// mpv's volume value: 0 to 100, as a whole number.
@@ -1916,5 +1991,30 @@ mod tests {
             last_idle <= first_idle + 2 * 1024,
             "idle RssAnon climbed across video load/reload/stop cycles: baseline={baseline_rss_kib} KiB active={active_rss:?} idle={idle_rss:?}"
         );
+    }
+
+    #[test]
+    fn direct_load_options_length_quote_urls_and_headers() {
+        let options = direct_load_options(&DirectLoad {
+            primary_url: "https://video.example.invalid/stream?a=1,2",
+            audio_url: Some("https://audio.example.invalid/a?x=1,2"),
+            user_agent: Some("Mozilla/5.0 (X11; Linux, x86_64)"),
+            start: Some(42.5),
+            paused: true,
+        });
+        assert!(options.contains("ytdl=no"));
+        assert!(options.contains("pause=yes"));
+        assert!(options.contains("start=42.500"));
+        assert!(options.contains("audio-file=%37%https://audio.example.invalid/a?x=1,2"));
+        assert!(options.contains("user-agent=%32%Mozilla/5.0 (X11; Linux, x86_64)"));
+
+        let minimal = direct_load_options(&DirectLoad {
+            primary_url: "https://video.example.invalid/s",
+            audio_url: None,
+            user_agent: None,
+            start: Some(0.0),
+            paused: false,
+        });
+        assert_eq!(minimal, "ytdl=no,pause=no");
     }
 }
