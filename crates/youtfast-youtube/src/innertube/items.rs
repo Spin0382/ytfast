@@ -2,9 +2,11 @@
 //! `shortsLockupViewModel`, `channelRenderer`, `playlistRenderer`) and rich
 //! text spans into `youtfast_core::model` types.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::Value;
 
-use super::edit::{collect_listed, find, text};
+use super::edit::{Lookup as _, collect_listed, find, text};
 use youtfast_core::model::{Channel, ChannelMeta, HistoryRow, PlaylistSummary, Span, Video};
 use youtfast_core::util;
 
@@ -129,15 +131,29 @@ pub fn parse_count(text: &str) -> Option<u64> {
     if text.is_empty() {
         return None;
     }
-    let word = text
+    let raw = text
         .split_whitespace()
-        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))?
-        .replace(',', "");
-    let (number, scale) = match word.chars().last()? {
-        'K' | 'k' => (&word[..word.len() - 1], 1e3),
-        'M' | 'm' => (&word[..word.len() - 1], 1e6),
-        'B' | 'b' => (&word[..word.len() - 1], 1e9),
-        _ => (word.as_str(), 1.0),
+        .find(|w| w.bytes().next().is_some_and(|b| b.is_ascii_digit()))?;
+    let mut stack = [0u8; 32];
+    let mut len = 0usize;
+    let cleaned = if !raw.contains(',') {
+        raw
+    } else if raw.len() <= stack.len() {
+        for byte in raw.bytes() {
+            if byte != b',' {
+                stack[len] = byte;
+                len += 1;
+            }
+        }
+        std::str::from_utf8(&stack[..len]).ok()?
+    } else {
+        return None;
+    };
+    let (number, scale) = match cleaned.as_bytes().last().copied()? {
+        b'K' | b'k' => (&cleaned[..cleaned.len() - 1], 1e3),
+        b'M' | b'm' => (&cleaned[..cleaned.len() - 1], 1e6),
+        b'B' | b'b' => (&cleaned[..cleaned.len() - 1], 1e9),
+        _ => (cleaned, 1.0),
     };
     let value: f64 = number.parse().ok()?;
     Some((value * scale).round() as u64)
@@ -224,7 +240,7 @@ pub fn members_only_badges(badges: Option<&Value>) -> bool {
         badges.iter().any(|badge| {
             ["/metadataBadgeRenderer/style", "/badgeViewModel/badgeStyle"]
                 .into_iter()
-                .filter_map(|path| badge.pointer(path).and_then(Value::as_str))
+                .filter_map(|path| badge.at(path).and_then(Value::as_str))
                 .any(|style| style.contains("MEMBERS_ONLY"))
         })
     })
@@ -243,7 +259,7 @@ pub fn from_renderer(renderer: &Value) -> Option<Video> {
         .is_some_and(|badges| {
             badges.iter().any(|badge| {
                 badge
-                    .pointer("/metadataBadgeRenderer/style")
+                    .at("/metadataBadgeRenderer/style")
                     .and_then(Value::as_str)
                     == Some("BADGE_STYLE_TYPE_LIVE_NOW")
             })
@@ -253,27 +269,27 @@ pub fn from_renderer(renderer: &Value) -> Option<Video> {
             .and_then(Value::as_array)
             .is_some_and(|overlays| {
                 overlays.iter().any(|o| {
-                    o.pointer("/thumbnailOverlayTimeStatusRenderer/style")
+                    o.at("/thumbnailOverlayTimeStatusRenderer/style")
                         .and_then(Value::as_str)
                         == Some("LIVE")
                 })
             });
     let short = renderer
-        .pointer("/navigationEndpoint/reelWatchEndpoint")
+        .at("/navigationEndpoint/reelWatchEndpoint")
         .is_some()
         || renderer
             .get("thumbnailOverlays")
             .and_then(Value::as_array)
             .is_some_and(|overlays| {
                 overlays.iter().any(|o| {
-                    o.pointer("/thumbnailOverlayTimeStatusRenderer/style")
+                    o.at("/thumbnailOverlayTimeStatusRenderer/style")
                         .and_then(Value::as_str)
                         == Some("SHORTS")
                 })
             });
     let avatar = renderer
-        .pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails")
-        .or_else(|| renderer.pointer("/channelThumbnail/thumbnails"));
+        .at("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails")
+        .or_else(|| renderer.at("/channelThumbnail/thumbnails"));
     let published = text(renderer.get("publishedTimeText"));
     let published_at = published.as_deref().and_then(parse_relative_age);
     let duration = text(renderer.get("lengthText"))
@@ -284,7 +300,7 @@ pub fn from_renderer(renderer: &Value) -> Option<Video> {
                 .and_then(|overlays| {
                     overlays
                         .iter()
-                        .find_map(|o| text(o.pointer("/thumbnailOverlayTimeStatusRenderer/text")))
+                        .find_map(|o| text(o.at("/thumbnailOverlayTimeStatusRenderer/text")))
                 })
         })
         .and_then(|length| parse_length(&length))
@@ -306,7 +322,7 @@ pub fn from_renderer(renderer: &Value) -> Option<Video> {
         channel: text(owner),
         channel_id: owner.and_then(|owner| {
             find(owner, &|v| {
-                v.pointer("/browseEndpoint/browseId")
+                v.at("/browseEndpoint/browseId")
                     .and_then(Value::as_str)
                     .filter(|id| id.starts_with("UC"))
             })
@@ -329,7 +345,7 @@ fn row_text_parts(row: &Value) -> impl Iterator<Item = &str> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|part| part.pointer("/text/content").and_then(Value::as_str))
+        .filter_map(|part| part.at("/text/content").and_then(Value::as_str))
 }
 
 /// The metadata row that names a lockup's channel, found by its `UC…` browse
@@ -342,7 +358,7 @@ pub(super) fn lockup_channel_row(rows: &[Value]) -> Option<usize> {
         .position(|row| {
             find(row, &|value| {
                 value
-                    .pointer("/browseEndpoint/browseId")
+                    .at("/browseEndpoint/browseId")
                     .and_then(Value::as_str)
                     .filter(|id| id.starts_with("UC"))
             })
@@ -475,19 +491,23 @@ pub fn from_lockup(lockup: &Value) -> Option<Video> {
         return None;
     }
     let id = lockup.get("contentId")?.as_str()?.to_owned();
-    let metadata = lockup.pointer("/metadata/lockupMetadataViewModel")?;
+    let metadata = lockup.at("/metadata/lockupMetadataViewModel")?;
     let title = metadata
-        .pointer("/title/content")
+        .at("/title/content")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
     let rows = metadata
-        .pointer("/metadata/contentMetadataViewModel/metadataRows")
+        .at("/metadata/contentMetadataViewModel/metadataRows")
         .and_then(Value::as_array);
     let channel_row = rows.and_then(|rows| lockup_channel_row(rows));
     let part = |row: usize, part: usize| {
         rows.and_then(|rows| rows.get(row))
-            .and_then(|row| row.pointer(&format!("/metadataParts/{part}/text/content")))
+            .and_then(|row| row.get("metadataParts"))
+            .and_then(Value::as_array)
+            .and_then(|parts| parts.get(part))
+            .and_then(|entry| entry.get("text"))
+            .and_then(|text| text.get("content"))
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
@@ -497,7 +517,7 @@ pub fn from_lockup(lockup: &Value) -> Option<Video> {
             rows.and_then(|rows| rows.get(row)).and_then(|row| {
                 find(row, &|value| {
                     value
-                        .pointer("/browseEndpoint/browseId")
+                        .at("/browseEndpoint/browseId")
                         .and_then(Value::as_str)
                         .filter(|id| id.starts_with("UC"))
                 })
@@ -508,7 +528,7 @@ pub fn from_lockup(lockup: &Value) -> Option<Video> {
     let badge = lockup.get("contentImage").and_then(|image| {
         find(image, &|value| {
             value
-                .pointer("/thumbnailBadgeViewModel/text")
+                .at("/thumbnailBadgeViewModel/text")
                 .and_then(Value::as_str)
         })
     });
@@ -521,8 +541,8 @@ pub fn from_lockup(lockup: &Value) -> Option<Video> {
     let published_at = published.as_deref().and_then(parse_relative_age);
     // YT-6: The channel's avatar, left of the title.
     let avatar = metadata
-        .pointer("/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources")
-        .or_else(|| metadata.pointer("/image/avatarViewModel/image/sources"));
+        .at("/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources")
+        .or_else(|| metadata.at("/image/avatarViewModel/image/sources"));
     Some(Video {
         id,
         title,
@@ -543,14 +563,14 @@ pub fn from_lockup(lockup: &Value) -> Option<Video> {
 /// or `thumbnailViewModel.thumbnailViewModel.image`).
 pub fn from_short(short: &Value) -> Option<Video> {
     let sources = short
-        .pointer("/thumbnailViewModel/thumbnailViewModel/image/sources")
-        .or_else(|| short.pointer("/thumbnail/sources"))
+        .at("/thumbnailViewModel/thumbnailViewModel/image/sources")
+        .or_else(|| short.at("/thumbnail/sources"))
         .and_then(Value::as_array)?;
     if sources.is_empty() {
         return None;
     }
     let id = short
-        .pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
+        .at("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
         .and_then(Value::as_str)
         .or_else(|| {
             short
@@ -560,7 +580,7 @@ pub fn from_short(short: &Value) -> Option<Video> {
         })?
         .to_owned();
     let title = short
-        .pointer("/overlayMetadata/primaryText/content")
+        .at("/overlayMetadata/primaryText/content")
         .and_then(Value::as_str)
         .or_else(|| {
             short
@@ -571,7 +591,7 @@ pub fn from_short(short: &Value) -> Option<Video> {
         .unwrap_or_default()
         .to_owned();
     let views = short
-        .pointer("/overlayMetadata/secondaryText/content")
+        .at("/overlayMetadata/secondaryText/content")
         .and_then(Value::as_str)
         .and_then(parse_count)
         .or_else(|| {
@@ -586,7 +606,7 @@ pub fn from_short(short: &Value) -> Option<Video> {
         .filter(|id| id.starts_with("UC"))
         .or_else(|| {
             short
-                .pointer("/onTap/innertubeCommand/reelWatchEndpoint/channelId")
+                .at("/onTap/innertubeCommand/reelWatchEndpoint/channelId")
                 .and_then(Value::as_str)
                 .filter(|id| id.starts_with("UC"))
         })
@@ -648,15 +668,19 @@ pub fn video_from_value(value: &Value) -> Option<Video> {
 /// Collects all unique videos on a page and the first continuation token.
 pub fn collect_videos_and_ctoken(page: &Value) -> (Vec<Video>, Option<String>) {
     let mut videos: Vec<Video> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
     let mut ctoken = None;
     let mut unknown = UnrecognisedItems::default();
     collect_listed(page, &mut |value, listed| {
         unknown.note(value, listed);
         if let Some(video) = video_from_value(value) {
-            if let Some(known) = videos.iter_mut().find(|known| known.id == video.id) {
+            if let Some(&idx) = seen.get(&video.id) {
+                let known = &mut videos[idx];
                 known.complete_from(&video);
                 known.short |= video.short;
             } else {
+                let idx = videos.len();
+                seen.insert(video.id.clone(), idx);
                 videos.push(video);
             }
         } else if ctoken.is_none() {
@@ -669,23 +693,23 @@ pub fn collect_videos_and_ctoken(page: &Value) -> (Vec<Video>, Option<String>) {
 
 pub fn extract_ctoken(value: &Value) -> Option<String> {
     value
-        .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+        .at("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
         .or_else(|| {
-            value.pointer(
+            value.at(
                 "/continuationItemRenderer/button/buttonRenderer/command/continuationCommand/token",
             )
         })
         .or_else(|| {
-            value.pointer(
+            value.at(
                 "/continuationItemViewModel/continuationCommand/innertubeCommand/continuationCommand/token",
             )
         })
         .or_else(|| {
-            value.pointer(
+            value.at(
                 "/continuationItemRenderer/continuationEndpoint/browseContinuation/continuation",
             )
         })
-        .or_else(|| value.pointer("/nextContinuationData/continuation"))
+        .or_else(|| value.at("/nextContinuationData/continuation"))
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
@@ -716,27 +740,27 @@ pub fn playlist_from_lockup(lockup: &Value) -> Option<PlaylistSummary> {
         return None;
     }
     let id = lockup.get("contentId")?.as_str()?.to_owned();
-    let metadata = lockup.pointer("/metadata/lockupMetadataViewModel")?;
+    let metadata = lockup.at("/metadata/lockupMetadataViewModel")?;
     let name = metadata
-        .pointer("/title/content")
+        .at("/title/content")
         .and_then(Value::as_str)?
         .to_owned();
     let thumbnail = widest(
         lockup
-            .pointer(
+            .at(
                 "/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/image/sources",
             )
-            .or_else(|| lockup.pointer("/contentImage/thumbnailViewModel/image/sources")),
+            .or_else(|| lockup.at("/contentImage/thumbnailViewModel/image/sources")),
     );
     let badge = lockup.get("contentImage").and_then(|image| {
         find(image, &|v| {
-            v.pointer("/thumbnailBadgeViewModel/text")
+            v.at("/thumbnailBadgeViewModel/text")
                 .and_then(Value::as_str)
         })
     });
     let videos = badge.and_then(parse_count);
     let first_part = metadata
-        .pointer("/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content")
+        .at("/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content")
         .and_then(Value::as_str)
         .filter(|part| {
             let lower = part.to_ascii_lowercase();
@@ -761,9 +785,9 @@ pub fn playlist_from_renderer(renderer: &Value) -> Option<PlaylistSummary> {
     let name = text(renderer.get("title")).unwrap_or_default();
     let thumbnail = widest(
         renderer
-            .pointer("/thumbnails/0/thumbnails")
-            .or_else(|| renderer.pointer("/thumbnail/thumbnails"))
-            .or_else(|| renderer.pointer("/playlistVideoThumbnailRenderer/thumbnail/thumbnails")),
+            .at("/thumbnails/0/thumbnails")
+            .or_else(|| renderer.at("/thumbnail/thumbnails"))
+            .or_else(|| renderer.at("/playlistVideoThumbnailRenderer/thumbnail/thumbnails")),
     );
     let channel =
         text(renderer.get("shortBylineText")).or_else(|| text(renderer.get("longBylineText")));
@@ -787,12 +811,13 @@ pub fn playlist_from_renderer(renderer: &Value) -> Option<PlaylistSummary> {
 
 pub fn collect_playlists_and_ctoken(page: &Value) -> (Vec<PlaylistSummary>, Option<String>) {
     let mut playlists: Vec<PlaylistSummary> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut ctoken = None;
     let mut unknown = UnrecognisedItems::default();
     collect_listed(page, &mut |value, listed| {
         unknown.note(value, listed);
         if let Some(pl) = playlist_from_value(value) {
-            if !playlists.iter().any(|known| known.id == pl.id) {
+            if seen.insert(pl.id.clone()) {
                 playlists.push(pl);
             }
         } else if ctoken.is_none() {
@@ -843,7 +868,7 @@ fn channel_is_verified(renderer: &Value) -> bool {
                     let mbr = badge.get("metadataBadgeRenderer").unwrap_or(badge);
                     let style = mbr.get("style").and_then(Value::as_str).unwrap_or("");
                     let icon = mbr
-                        .pointer("/icon/iconType")
+                        .at("/icon/iconType")
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     style.contains("VERIFIED") || icon.contains("CHECK")
@@ -860,11 +885,11 @@ pub fn channel_with_meta_from_value(value: &Value) -> Option<(Channel, ChannelMe
         .or_else(|| value.get("gridChannelRenderer"))?;
     let id = renderer.get("channelId")?.as_str()?.to_owned();
     let name = text(renderer.get("title")).unwrap_or_default();
-    let avatar = widest(renderer.pointer("/thumbnail/thumbnails"));
+    let avatar = widest(renderer.at("/thumbnail/thumbnails"));
 
     let mut meta = ChannelMeta::default();
     if let Some(canonical) = renderer
-        .pointer("/navigationEndpoint/browseEndpoint/canonicalBaseUrl")
+        .at("/navigationEndpoint/browseEndpoint/canonicalBaseUrl")
         .and_then(Value::as_str)
     {
         let trimmed = canonical.trim_start_matches('/');
@@ -937,10 +962,10 @@ pub fn collect_history_and_ctoken(page: &Value) -> (Vec<HistoryRow>, Option<Stri
         unknown.note(value, listed);
         if let Some(section) = value.get("itemSectionRenderer") {
             let section_day = section
-                .pointer("/header/itemSectionHeaderRenderer/title")
+                .at("/header/itemSectionHeaderRenderer/title")
                 .and_then(|t| {
                     text(Some(t)).or_else(|| {
-                        t.pointer("/runs/0/text")
+                        t.at("/runs/0/text")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                     })
@@ -1015,15 +1040,53 @@ fn spans_from_attributed(
     command_runs: Option<&Value>,
     watching_id: &str,
 ) -> Vec<Span> {
-    let Some(runs) = command_runs.and_then(Value::as_array) else {
+    let Some(runs) = command_runs
+        .and_then(Value::as_array)
+        .filter(|r| !r.is_empty())
+    else {
         return if content.is_empty() {
             Vec::new()
         } else {
             vec![Span::Text(content.to_owned())]
         };
     };
+    if content.is_ascii() {
+        let mut out = Vec::with_capacity(runs.len() * 2 + 1);
+        let mut cursor = 0usize;
+        let len_u8 = content.len();
+        for run in runs {
+            let Some(start_raw) = run.get("startIndex").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(len_raw) = run.get("length").and_then(Value::as_u64) else {
+                continue;
+            };
+            let end = (start_raw as usize)
+                .saturating_add(len_raw as usize)
+                .min(len_u8);
+            let start = (start_raw as usize).min(len_u8);
+            if start > cursor {
+                out.push(Span::Text(content[cursor..start].to_owned()));
+            }
+            if end > start {
+                let endpoint = run
+                    .at("/onTap/innertubeCommand")
+                    .or_else(|| run.get("onTap"));
+                out.push(span_from_endpoint(
+                    content[start..end].to_owned(),
+                    endpoint,
+                    watching_id,
+                ));
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < len_u8 {
+            out.push(Span::Text(content[cursor..].to_owned()));
+        }
+        return out;
+    }
     let utf16: Vec<u16> = content.encode_utf16().collect();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(runs.len() * 2 + 1);
     let mut cursor = 0usize;
     for run in runs {
         let Some(start) = run.get("startIndex").and_then(Value::as_u64) else {
@@ -1045,7 +1108,7 @@ fn spans_from_attributed(
             && let Ok(slice) = String::from_utf16(&utf16[start..end])
         {
             let endpoint = run
-                .pointer("/onTap/innertubeCommand")
+                .at("/onTap/innertubeCommand")
                 .or_else(|| run.get("onTap"));
             out.push(span_from_endpoint(slice, endpoint, watching_id));
         }
@@ -1314,6 +1377,33 @@ mod tests {
                         verified: false,
                     }
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_count_and_ascii_attributed_spans_preserve_exact_output() {
+        assert_eq!(parse_count("1,234,567 views"), Some(1_234_567));
+        assert_eq!(parse_count("1.5M subscribers"), Some(1_500_000));
+        assert_eq!(parse_count(" "), None);
+
+        let ascii = serde_json::json!({
+            "content": "See 0:15 here and visit",
+            "commandRuns": [{
+                "startIndex": 4,
+                "length": 4,
+                "onTap": { "innertubeCommand": { "watchEndpoint": { "videoId": "aaaaaaaaaaa", "startTimeSeconds": 15 } } }
+            }]
+        });
+        assert_eq!(
+            spans_from_value(Some(&ascii), "aaaaaaaaaaa"),
+            vec![
+                Span::Text("See ".into()),
+                Span::Seek {
+                    text: "0:15".into(),
+                    seconds: 15,
+                },
+                Span::Text(" here and visit".into()),
             ]
         );
     }

@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
 
+use super::edit::Lookup as _;
 use crate::backoff::{RequestGate, RequestIntent, RequestPermit, retry_after};
 use youtfast_core::{privacy::YOUTUBE_RATE_LIMITED, util};
 
@@ -213,7 +214,7 @@ impl Client {
         match check {
             Ok(resp) => {
                 let logged_in = resp
-                    .pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+                    .at("/responseContext/mainAppWebResponseContext/loggedOut")
                     .and_then(Value::as_bool)
                     != Some(true)
                     && resp.get("actions").is_some();
@@ -248,7 +249,7 @@ impl Client {
     /// Fetches a fresh `visitorData` token from YouTube when needed.
     pub async fn get_visitor_data(&self) -> Result<String, Error> {
         let resp = self.post_raw("guide", &json!({}), false, None).await?;
-        resp.pointer("/responseContext/visitorData")
+        resp.at("/responseContext/visitorData")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| Error::Extraction("missing visitorData".into()))
@@ -320,7 +321,7 @@ impl Client {
         let value = read_json(req.json(&payload).send().await?, permit).await?;
         if !authenticated
             && let Some(v) = value
-                .pointer("/responseContext/visitorData")
+                .at("/responseContext/visitorData")
                 .and_then(Value::as_str)
         {
             *self
@@ -455,7 +456,7 @@ pub fn response_reports_limit(code: u16, value: &Value) -> bool {
         .into_iter()
         .any(|field| {
             value
-                .pointer(field)
+                .at(field)
                 .and_then(Value::as_str)
                 .is_some_and(|text| limiting_status(code, text))
         })
@@ -519,17 +520,18 @@ async fn read_json(response: reqwest::Response, permit: RequestPermit) -> Result
     let (response, permit) = check_response(response, permit)?;
     let status = response.status();
     let delay = retry_delay(&response);
-    let text = response.text().await?;
-    let json = serde_json::from_str::<Value>(&text);
+    let bytes = response.bytes().await?;
+    let json = serde_json::from_slice::<Value>(&bytes);
     let message = json
         .as_ref()
         .ok()
-        .and_then(|v| v.pointer("/error/message"))
+        .and_then(|v| v.at("/error/message"))
         .and_then(Value::as_str);
     if json
         .as_ref()
         .is_ok_and(|value| response_reports_limit(status.as_u16(), value))
-        || (!status.is_success() && limiting_status(status.as_u16(), &text))
+        || (!status.is_success()
+            && limiting_status(status.as_u16(), &String::from_utf8_lossy(&bytes)))
     {
         return Err(limited(permit, delay));
     }
