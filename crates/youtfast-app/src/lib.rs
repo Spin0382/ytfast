@@ -9,9 +9,10 @@ use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
 use youtfast_appearance::theme::{self, Palette};
 use youtfast_backend::{
-    Backend, Command, CommentsKey, Event, ForYouRequest, Payload, Request, SignInMethod, Slot,
-    TopicSearchConsent,
+    Backend, Command, CommentsKey, DownloadControl, Event, ForYouRequest, Payload, Request,
+    SignInMethod, Slot, TopicSearchConsent,
 };
+use youtfast_core::download::DownloadTools;
 use youtfast_core::model::{
     AccountSource, Channel, ChannelAbout, ChannelHeader, ChannelMeta, ChannelTab, CommentRow,
     Details, FeedFilter, Fetch, HistoryRow, Listing, PageItems, PlaylistSummary, Quality, Rating,
@@ -24,6 +25,7 @@ use youtfast_logic::alerts;
 use youtfast_logic::warm_pool::{SlotKind, WarmPool};
 use youtfast_mpv::{self as mpv, GetProcAddress, Mpv, NativeDisplay, VideoSurface};
 use youtfast_storage::account;
+use youtfast_storage::downloads::Downloads;
 use youtfast_storage::library::{Account, DevicePlaylist, Import, Library};
 use youtfast_storage::paths::Dirs;
 use youtfast_storage::settings::{Settings, ThemeChoice};
@@ -31,6 +33,8 @@ use youtfast_youtube::innertube;
 use youtfast_youtube::ytdlp;
 
 pub use action::Action;
+pub use downloads::{DownloadButtonState, DownloadStatus, MAX_BATCH_DOWNLOAD, PendingDownloadAll};
+pub use selection::Selection;
 pub use watch::failure_message;
 pub use youtfast_backend::YouTubeRequestStatus;
 
@@ -382,6 +386,26 @@ pub struct State {
     pub page_videos: Listing<Video>,
     /// What this computer keeps, with or without an account.
     pub library: Library,
+    /// Device-local media downloads and restartable queue.
+    pub downloads: Downloads,
+    /// Transient progress and waiting status for active downloads.
+    pub download_status: HashMap<String, DownloadStatus>,
+    /// Availability of `yt-dlp` and `ffmpeg` detected on `PATH`.
+    pub download_tools: Option<DownloadTools>,
+    /// Whether this run already asked the backend to look for the tools.
+    pub download_tools_requested: bool,
+    /// Whether a download finished since the user last visited the Downloads page.
+    pub downloads_unseen: bool,
+    /// Whether the one-time downloads notice modal is currently open.
+    pub downloads_notice_open: bool,
+    /// Whether the top bar downloads popover is open.
+    pub downloads_popup_open: bool,
+    /// Pending "Download all" confirmation batch.
+    pub pending_download_all: Option<PendingDownloadAll>,
+    /// Whether the currently playing video was opened from a local downloaded file.
+    pub playing_local: bool,
+    /// Whether the watch page is showing saved offline metadata after a network failure.
+    pub offline_details: bool,
     pub account: AccountState,
     /// Account or device, on pages that exist both ways.
     pub source: Source,
@@ -581,6 +605,8 @@ pub struct State {
     pub sync_port_draft: String,
     /// Reachable local VPN and LAN addresses for this computer.
     pub sync_addresses: Vec<youtfast_storage::sync::LocalSyncAddress>,
+    /// In-memory multi-select state for the active video listing; never persisted.
+    pub selection: Selection,
 }
 
 /// Maximum number of recent searches kept in memory for the command palette.
@@ -1736,6 +1762,7 @@ pub struct App {
     /// When the active load bypassed yt-dlp with cached stream URLs, holds the
     /// parameters needed to retry transparently through yt-dlp on failure.
     direct_fallback: Option<watch::DirectFallback>,
+    pending_local_playback: Option<watch::LocalPlayback>,
     playback_deferred: bool,
     bot_checked_videos: HashSet<String>,
     surface: Option<VideoSurface>,
@@ -1864,6 +1891,8 @@ impl App {
         theme::apply_style(ctx, &palette, applied_style);
         let mut state = State {
             library: Library::load(&dirs.library()).context("could not safely load the library")?,
+            downloads: Downloads::load(&dirs.downloads())
+                .context("could not safely load the downloads")?,
             themes_dir: dirs.config.join("themes").display().to_string(),
             palette,
             applied_interface_style: applied_style,
@@ -1930,6 +1959,7 @@ impl App {
             playback_request: None,
             active_streams: None,
             direct_fallback: None,
+            pending_local_playback: None,
             playback_deferred: false,
             bot_checked_videos: HashSet::new(),
             playback_report: history_sync::PlaybackReport::default(),
@@ -2001,6 +2031,7 @@ impl App {
             app.state.account = AccountState::SigningIn;
             app.backend.send(Command::Switch(account));
         }
+        app.startup_downloads();
         app.load(View::Home, false);
         if let Some(open) = open {
             app.state.query = open.clone();
@@ -2229,6 +2260,12 @@ impl App {
                 self.state.browsers = browsers;
                 self.state.browser_profiles = profiles;
             }
+            Event::Download(event) => self.handle_download_event(event),
+            Event::DownloadTools(tools) => self.state.download_tools = Some(tools),
+            Event::DownloadFolderPicked(folder) => {
+                self.state.settings.downloads.folder = Some(folder);
+                self.save_settings();
+            }
         }
     }
 
@@ -2241,6 +2278,7 @@ impl App {
                 if self.state.palette_open {
                     self.state.keys_open = false;
                     self.state.notifications_popup_open = false;
+                    self.state.downloads_popup_open = false;
                     self.state.player_menu = PlayerMenu::Closed;
                 }
             }
@@ -2276,9 +2314,13 @@ impl App {
                 self.state.search_query = text.to_owned();
                 self.state.record_recent_search(text);
                 self.state.view = View::Results;
+                self.state.selection.clear();
                 self.load_explicitly(View::Results);
             }
-            Action::Open(video) => self.open(video),
+            Action::Open(video) => {
+                self.state.selection.clear();
+                self.open(video);
+            }
             Action::OpenVideoTab(video) => self.state.video_tabs.add(video),
             Action::SelectVideoTab(id) => {
                 if let Some(video) = self.state.video_tabs.video(&id).cloned() {
@@ -2362,12 +2404,21 @@ impl App {
                 }
                 self.leave_video(ctx);
                 self.state.view = view;
+                self.state.selection.clear();
                 if view == View::Notifications {
                     self.mark_notifications_visited();
+                }
+                if view == View::Downloads {
+                    self.state.downloads_unseen = false;
                 }
                 // A browser profile made since start-up shows up too.
                 if view == View::Account {
                     self.backend.send(Command::LoadBrowserProfiles);
+                }
+                // The Downloads settings report the tools even while
+                // downloads are off, when start-up does not look for them.
+                if view == View::Settings {
+                    self.check_download_tools();
                 }
                 self.load(view, false);
             }
@@ -2378,6 +2429,7 @@ impl App {
                 self.open_page(ctx, View::Playlist, Page::Playlist { id, name });
             }
             Action::Refresh => {
+                self.state.selection.clear();
                 self.load_explicitly(self.state.view);
                 // On the watch page, Refresh also re-requests the details.
                 if self.state.view == View::Watch
@@ -2388,23 +2440,28 @@ impl App {
             }
             Action::SetSearchOptions(options) => {
                 self.state.search_options = options;
+                self.state.selection.clear();
                 self.load_explicitly(View::Results);
             }
             Action::SetChannelOrder(order) => {
                 self.state.channel_order = order;
+                self.state.selection.clear();
                 self.load(View::Channel, true);
             }
             Action::SetHistoryQuery(query) => {
                 self.state.history_query = query;
                 self.state.reset_cursor();
+                self.state.selection.clear();
             }
             Action::SetWatchLaterQuery(query) => {
                 self.state.watch_later_query = query;
                 self.state.reset_cursor();
+                self.state.selection.clear();
             }
             Action::SetLikedQuery(query) => {
                 self.state.liked_query = query;
                 self.state.reset_cursor();
+                self.state.selection.clear();
             }
             Action::SetPlaylistsQuery(query) => {
                 self.state.playlists_query = query;
@@ -2443,6 +2500,7 @@ impl App {
                     self.save_library();
                     if matches!(&self.state.page, Some(Page::Playlist { id: open_id, .. }) if open_id == &id)
                     {
+                        self.state.selection.clear();
                         self.sync_local_playlist_page(&id);
                     }
                 }
@@ -2460,6 +2518,7 @@ impl App {
                     self.save_library();
                     if matches!(&self.state.page, Some(Page::Playlist { id: open_id, .. }) if open_id == &playlist)
                     {
+                        self.state.selection.clear();
                         self.sync_local_playlist_page(&playlist);
                     }
                 }
@@ -2469,6 +2528,7 @@ impl App {
                     self.save_library();
                     if matches!(&self.state.page, Some(Page::Playlist { id: open_id, .. }) if open_id == &playlist)
                     {
+                        self.state.selection.clear();
                         self.sync_local_playlist_page(&playlist);
                     }
                 }
@@ -2483,11 +2543,13 @@ impl App {
             }
             Action::RemoveHistory(id) => {
                 if self.state.library.remove_history(&id) {
+                    self.state.selection.clear();
                     self.save_feed_filters();
                 }
             }
             Action::PlayPlaylist => {
                 if let Some(video) = self.state.page_videos.items().first().cloned() {
+                    self.state.selection.clear();
                     self.open(video);
                 }
             }
@@ -2495,15 +2557,18 @@ impl App {
                 self.state.settings.history_sync = sync;
                 self.state.history_filter = youtfast_logic::history::HistoryFilter::All;
                 self.state.reset_cursor();
+                self.state.selection.clear();
                 self.save_settings();
             }
             Action::SetHistoryFilter(filter) => {
                 self.state.history_filter = filter;
                 self.state.reset_cursor();
+                self.state.selection.clear();
                 self.load(View::History, false);
             }
             Action::SetSource(source) => {
                 self.state.source = source;
+                self.state.selection.clear();
                 self.load(self.state.view, false);
             }
             Action::TogglePause => {
@@ -2627,10 +2692,14 @@ impl App {
             }
             Action::ToggleWatchLater(video) => {
                 self.state.library.toggle_watch_later(video);
+                if self.state.view == View::WatchLater {
+                    self.state.selection.clear();
+                }
                 self.save_library();
             }
             Action::ClearHistory => {
                 self.state.library.clear_history();
+                self.state.selection.clear();
                 self.save_feed_filters();
             }
             Action::ImportTakeout => {
@@ -2754,6 +2823,7 @@ impl App {
             Action::SetRecommendations(preferences) => self.set_recommendations(ctx, preferences),
             Action::SetFeedFilter(filter) => {
                 self.state.feed_filter = filter;
+                self.state.selection.clear();
                 self.load_visible_for_you();
             }
             Action::CopyLink(url) => {
@@ -2926,27 +2996,32 @@ impl App {
             }
             Action::HideVideo(id) => {
                 if self.state.library.hide_video(id) {
+                    self.state.selection.clear();
                     self.save_feed_filters();
                 }
             }
             Action::ClearHiddenVideos => {
                 if self.state.library.clear_hidden_videos() {
+                    self.state.selection.clear();
                     self.save_feed_filters();
                 }
             }
             Action::BlockChannel(channel) => {
                 if self.state.library.block_channel(channel) {
+                    self.state.selection.clear();
                     self.save_feed_filters();
                 }
             }
             Action::UnblockChannel(id) => {
                 if self.state.library.unblock_channel(&id) {
+                    self.state.selection.clear();
                     self.save_feed_filters();
                 }
             }
             Action::SetHideWatched(hide) => {
                 if self.state.settings.hide_watched != hide {
                     self.state.settings.hide_watched = hide;
+                    self.state.selection.clear();
                     self.save_settings();
                 }
             }
@@ -2968,6 +3043,49 @@ impl App {
             Action::SetDeviceSyncPort(port) => self.set_device_sync_port(port),
             Action::SetDeviceSyncEvery(minutes) => self.set_device_sync_every(minutes),
             Action::SyncDevicesNow => self.sync_devices_now(true),
+            Action::ToggleSelectionMode => {
+                if self.state.supports_selection_view() {
+                    self.state.selection.toggle_mode(self.state.view);
+                }
+            }
+            Action::ExitSelectionMode => self.state.selection.clear(),
+            Action::ClearSelection => self.state.selection.clear_items(),
+            Action::SelectVideo { id, index, range } => {
+                self.state.select_video(&id, index, range);
+            }
+            Action::SelectAllVideos => self.state.select_all_videos(),
+            Action::EnqueueSelected => self.enqueue_selected(),
+            Action::AddSelectedToWatchLater => self.add_selected_to_watch_later(),
+            Action::DownloadSelected => self.download_selected(),
+            Action::Download { video, quality } => self.download_single(video, quality),
+            Action::DownloadAll { videos, quality } => self.request_download_all(videos, quality),
+            Action::ConfirmDownloadAll => self.confirm_download_all(),
+            Action::CancelDownloadAll => self.state.pending_download_all = None,
+            Action::PauseDownload(id) => self.pause_download(id),
+            Action::ResumeDownload(id) => self.resume_download(id),
+            Action::CancelDownload(id) => self.cancel_download(id),
+            Action::RetryDownload(id) => self.retry_download(id),
+            Action::RemoveDownload { id, delete_file } => self.remove_download(id, delete_file),
+            Action::MoveDownload { id, to } => self.move_download(id, to),
+            Action::PauseAllDownloads => self.pause_all_downloads(),
+            Action::ResumeAllDownloads => self.resume_all_downloads(),
+            Action::ClearFinishedDownloads => self.clear_finished_downloads(),
+            Action::PlayDownload(id) => self.play_download(&id),
+            Action::ShowDownloadInFolder(id) => self.show_download_in_folder(&id),
+            Action::OpenDownloadsFolder => self.open_downloads_folder(),
+            Action::RetryDownloadsNow => self
+                .backend
+                .send(Command::DownloadControl(DownloadControl::RetryNow)),
+            Action::VisitDownloads => self.visit_downloads(ctx),
+            Action::SetDownloadsEnabled(enabled) => self.set_downloads_enabled(enabled),
+            Action::AcceptDownloadsNotice => self.accept_downloads_notice(),
+            Action::CancelDownloadsNotice => self.state.downloads_notice_open = false,
+            Action::PickDownloadFolder => self.pick_download_folder(),
+            Action::SetDownloadQuality(quality) => self.set_download_quality(quality),
+            Action::SetDownloadParallel(count) => self.set_download_parallel(count),
+            Action::SetDownloadNotify(notify) => self.set_download_notify(notify),
+            Action::SetDownloadSubtitles(save) => self.set_download_subtitles(save),
+            Action::SetDownloadSpeedLimit(limit) => self.set_download_speed_limit(limit),
         }
     }
 
@@ -3153,7 +3271,15 @@ impl eframe::App for App {
         let key = (self.state.view, navigation::cursor_key(&self.state));
         if key != self.cursor_key {
             self.state.reset_cursor();
+            self.state.selection.clear();
             self.cursor_key = key;
+        } else if self
+            .state
+            .selection
+            .view
+            .is_some_and(|view| view != self.state.view)
+        {
+            self.state.selection.clear();
         }
         self.playback_tick(ctx);
         self.prefetch_playlist();
@@ -3171,6 +3297,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.update_theme(ui.ctx());
+        if self.pending_local_playback.is_some()
+            && !self.state.audio_only
+            && let Some(surface) = &self.surface
+        {
+            surface.prepare_renderer(ui);
+        }
         if self.state.pip_open {
             self.sync_pip_bridge(ui.ctx());
         }
@@ -3218,6 +3350,8 @@ impl eframe::App for App {
         // A volume changed in the last second is not saved yet.
         self.backend
             .save_final(&self.state.library, &self.state.settings, &self.dirs);
+        self.backend
+            .save_downloads_final(&self.state.downloads, &self.dirs);
         // The renderer goes first, with the GL context current, and mpv
         // after it, as libmpv requires.
         if let (Some(surface), Some(gl)) = (self.surface.take(), gl) {
@@ -3264,6 +3398,7 @@ mod action;
 pub mod cast;
 pub mod dearrow;
 mod device_sync;
+mod downloads;
 mod history_sync;
 pub mod images;
 mod loading;
@@ -3271,6 +3406,7 @@ mod navigation;
 mod notifications;
 pub mod now_playing;
 pub mod player;
+mod selection;
 mod themes;
 mod video_actions;
 mod watch;

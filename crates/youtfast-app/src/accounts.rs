@@ -25,6 +25,7 @@ impl State {
         egui::Popup::close_all(ctx);
         ctx.request_repaint();
         self.reset_cursor();
+        self.selection.clear();
         self.account_subscriptions = Listing::Idle;
         self.subscriptions_more = None;
         self.subscriptions_more_state = Fetch::Idle;
@@ -94,6 +95,7 @@ impl State {
         self.alerts.clear();
         self.alerts_visit.clear();
         self.notifications_popup_open = false;
+        self.downloads_popup_open = false;
         self.palette_open = false;
         self.palette_query.clear();
         self.palette_cursor = 0;

@@ -69,6 +69,9 @@ pub fn history(ui: &mut Ui, state: &State, actions: &mut Vec<Action>) {
             {
                 actions.push(Action::ClearHistory);
             }
+            if !cache.entries.is_empty() {
+                results::select_toggle(ui, state, actions);
+            }
             if in_progress > 0 {
                 toolbar_summary(
                     ui,
@@ -82,6 +85,9 @@ pub fn history(ui: &mut Ui, state: &State, actions: &mut Vec<Action>) {
                 );
             }
         });
+        if !cache.entries.is_empty() {
+            results::selection_bar(ui, state, actions);
+        }
         if account {
             match &state.account_history {
                 Listing::Loading => results::loading(ui, state, "history"),
@@ -112,7 +118,8 @@ pub fn history(ui: &mut Ui, state: &State, actions: &mut Vec<Action>) {
         }
         let now = util::now();
         // Rows are one height, so each day's run is drawn only where it shows.
-        let show_remove = source != Some(Source::Account) || state.merged_history();
+        let show_remove =
+            !state.is_selecting() && (source != Some(Source::Account) || state.merged_history());
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -312,10 +319,17 @@ fn history_row(
                         selected,
                         locale,
                     );
-                    widgets::video_interactions(ui, &response, state, video, actions);
+                    widgets::video_interactions_at(
+                        ui,
+                        &response,
+                        state,
+                        video,
+                        Some(index),
+                        actions,
+                    );
                 },
             );
-            if row.device.is_some() {
+            if controls && row.device.is_some() {
                 if widgets::icon_button(
                     ui,
                     youtfast_appearance::icons::Icon::Close,

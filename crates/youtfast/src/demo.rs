@@ -190,6 +190,7 @@ pub(crate) fn fixture(page: &str) -> State {
         "playlist" => View::Playlist,
         "history" => View::History,
         "watch-later" => View::WatchLater,
+        "downloads" => View::Downloads,
         "liked" => View::Liked,
         "playlists" => View::Playlists,
         "settings" => View::Settings,
@@ -695,6 +696,38 @@ impl eframe::App for Demo {
                 }
                 Action::SetHideWatched(hide) => {
                     self.state.settings.hide_watched = hide;
+                    self.state.selection.clear();
+                }
+                Action::ToggleSelectionMode => {
+                    if self.state.supports_selection_view() {
+                        self.state.selection.toggle_mode(self.state.view);
+                    }
+                }
+                Action::ExitSelectionMode => self.state.selection.clear(),
+                Action::ClearSelection => self.state.selection.clear_items(),
+                Action::SelectVideo { id, index, range } => {
+                    self.state.select_video(&id, index, range);
+                }
+                Action::SelectAllVideos => self.state.select_all_videos(),
+                Action::EnqueueSelected => {
+                    self.state.enqueue_selected();
+                }
+                Action::AddSelectedToWatchLater => {
+                    self.state.add_selected_to_watch_later();
+                }
+                Action::DownloadSelected => {
+                    if let Some(batch) = self.state.prepare_selected_download_batch() {
+                        self.state.pending_download_all = Some(batch);
+                    }
+                }
+                Action::MoveDownload { id, to } => {
+                    self.state.move_download(&id, to);
+                }
+                Action::SetDownloadSubtitles(save) => {
+                    self.state.settings.downloads.save_subtitles = save;
+                }
+                Action::SetDownloadSpeedLimit(limit) => {
+                    self.state.settings.downloads.speed_limit = limit;
                 }
                 _ => {}
             }
@@ -1081,6 +1114,7 @@ fn populate_library_demo(state: &mut State, page: &str) {
     populate_subscriptions_demo(state);
     state.view = match page {
         "watch-later" => View::WatchLater,
+        "downloads" => View::Downloads,
         "liked" => View::Liked,
         "playlists" => View::Playlists,
         _ => View::History,

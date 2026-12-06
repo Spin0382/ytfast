@@ -8,7 +8,7 @@ use youtfast_i18n::{Locale, format as trf, gettext as tr};
 
 use super::STRIP;
 use super::surface::on_video_style;
-use youtfast_app::player::{SPEEDS, at_live_edge, speed_label};
+use youtfast_app::player::{SPEEDS, at_live_edge, captions_offered, speed_label};
 use youtfast_app::{Action, PlayerMenu, State};
 use youtfast_appearance::icons::Icon;
 use youtfast_appearance::theme;
@@ -189,10 +189,13 @@ fn has_channel_id(state: &State) -> bool {
 
 /// How many rows the open page of the menu has.
 fn menu_rows(state: &State, status: &Status, live: bool) -> usize {
+    let captions = captions_offered(state, status);
     match state.player_menu {
         PlayerMenu::Closed => 0,
         PlayerMenu::Main => {
-            4 + usize::from(!at_live_edge(live, status)) + usize::from(status.captions_available())
+            3 + usize::from(!state.playing_local)
+                + usize::from(!at_live_edge(live, status))
+                + usize::from(captions)
         }
         PlayerMenu::Speed => 1 + usize::from(!live && has_channel_id(state)) + SPEEDS.len(),
         PlayerMenu::Quality => 2 + offered(state).len(),
@@ -262,7 +265,7 @@ fn main_menu(
     {
         actions.push(Action::SetAutoplay(!on));
     }
-    if status.captions_available() {
+    if captions_offered(state, status) {
         let current = status
             .subtitles
             .iter()
@@ -290,32 +293,34 @@ fn main_menu(
             state.player_menu = PlayerMenu::Speed;
         }
     }
-    let playing = (status.video_width > 0 && status.video_height > 0).then(|| {
-        Resolution::from_size(
-            status.video_width as u32,
-            status.video_height as u32,
-            status.fps.round() as u32,
-        )
-    });
-    let quality = if state.audio_only {
-        tr(locale, "Audio only").into_owned()
-    } else {
-        match (state.settings.quality, playing) {
-            (Quality::Auto, Some(playing)) => trf(
-                locale,
-                "Auto · {resolution}",
-                &[("resolution", &playing.label())],
-            ),
-            (Quality::Auto, None) => tr(locale, "Auto").into_owned(),
-            (_, Some(playing)) => playing.label(),
-            (Quality::Max(lines), None) => format!("{lines}p"),
+    if !state.playing_local {
+        let playing = (status.video_width > 0 && status.video_height > 0).then(|| {
+            Resolution::from_size(
+                status.video_width as u32,
+                status.video_height as u32,
+                status.fps.round() as u32,
+            )
+        });
+        let quality = if state.audio_only {
+            tr(locale, "Audio only").into_owned()
+        } else {
+            match (state.settings.quality, playing) {
+                (Quality::Auto, Some(playing)) => trf(
+                    locale,
+                    "Auto · {resolution}",
+                    &[("resolution", &playing.label())],
+                ),
+                (Quality::Auto, None) => tr(locale, "Auto").into_owned(),
+                (_, Some(playing)) => playing.label(),
+                (Quality::Max(lines), None) => format!("{lines}p"),
+            }
+        };
+        if value_row(ui, &tr(locale, "Quality"), &quality)
+            .on_hover_text(playback_details(status, locale))
+            .clicked()
+        {
+            state.player_menu = PlayerMenu::Quality;
         }
-    };
-    if value_row(ui, &tr(locale, "Quality"), &quality)
-        .on_hover_text(playback_details(status, locale))
-        .clicked()
-    {
-        state.player_menu = PlayerMenu::Quality;
     }
 }
 
@@ -558,6 +563,45 @@ mod tests {
             all_actions.extend(actions);
         }
         all_actions
+    }
+
+    #[test]
+    fn local_file_without_subtitles_draws_only_the_rows_keyboard_navigation_counts() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = State {
+            watching: Some(Video::from_id("aaaaaaaaaaa".into())),
+            player_menu: PlayerMenu::Main,
+            playing_local: true,
+            ..State::default()
+        };
+        // A saved file loads like a direct stream, so mpv reports one.
+        let status = Status {
+            direct_stream: true,
+            idle: false,
+            ..Status::default()
+        };
+
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            texts = draw_speed_menu(&ctx, &mut state, &status, false, Vec::new()).1;
+        }
+        let drawn: Vec<&str> = [
+            "Full screen",
+            "Sound",
+            "Autoplay",
+            "Captions",
+            "Playback speed",
+            "Quality",
+        ]
+        .into_iter()
+        .filter(|label| texts.iter().any(|(text, _)| text == label))
+        .collect();
+        assert_eq!(
+            drawn,
+            ["Full screen", "Sound", "Autoplay", "Playback speed"]
+        );
+        assert_eq!(menu_rows(&state, &status, false), drawn.len());
     }
 
     #[test]

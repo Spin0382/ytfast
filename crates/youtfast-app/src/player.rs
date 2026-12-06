@@ -288,6 +288,12 @@ pub fn speed_label(speed: f64) -> String {
     format!("{text}×")
 }
 
+/// Whether the player offers captions: tracks mpv already has, or YouTube's
+/// for a direct stream. A saved file offers only the subtitles saved with it.
+pub fn captions_offered(state: &State, status: &mpv::Status) -> bool {
+    !status.subtitles.is_empty() || (status.direct_stream && !status.idle && !state.playing_local)
+}
+
 /// Whether `status` is currently at the live edge of a live stream.
 pub fn at_live_edge(watching_live: bool, status: &mpv::Status) -> bool {
     if !watching_live {
@@ -369,9 +375,27 @@ impl App {
         let Some(video) = &self.state.watching else {
             return;
         };
+        let local_file = (!video.live)
+            .then(|| self.state.local_download_file(&video.id))
+            .flatten();
         let Some(player) = &mut self.player else {
             return;
         };
+        if let Some(local_path) = local_file {
+            if let Some(surface) = &self.surface {
+                surface.forget();
+            }
+            let start = if self.playback_deferred {
+                self.playback_deferred = false;
+                self.state.library.resume_position(&video.id)
+            } else {
+                Some(player.status().position.max(0.0))
+            };
+            let id = video.id.clone();
+            self.queue_local_playback(&id, local_path, start, false);
+            return;
+        }
+        self.pending_local_playback = None;
         let request = match self.backend.begin_playback(true) {
             Ok(request) => request,
             Err(message) => {
@@ -551,7 +575,7 @@ impl App {
         let Some(status) = self.player.as_ref().map(Mpv::status) else {
             return;
         };
-        if status.direct_stream {
+        if status.direct_stream && !self.state.playing_local {
             self.reload_playback(true);
         } else if status.subtitles.iter().any(|subtitle| subtitle.selected) {
             self.set_subtitle(None);
