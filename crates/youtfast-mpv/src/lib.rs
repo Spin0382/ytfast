@@ -400,6 +400,10 @@ pub struct Mpv {
     audio_only: bool,
     /// Mini-player / Picture-in-Picture is active (no main root window frames needed on idle).
     pip_open: bool,
+    /// Resting in the warm/idle pool: unobserve `time-pos` and
+    /// `demuxer-cache-time` so background prefetch does not wake ROOT, while
+    /// discrete events such as `Event::Idle` still arrive.
+    background: bool,
     /// `time-pos` and `demuxer-cache-time` are read on a timer instead of observed:
     /// without observing them per packet/change, mpv does not wake an entire frame
     /// just to nudge the seek/cache bars.
@@ -439,7 +443,7 @@ impl Mpv {
         let raw_options = raw_options(max_resolution, &captions);
         let volume = volume.clamp(0.0, 100.0);
         let initial_volume = volume_text(volume);
-        let options: [(&CStr, &str); 15] = [
+        let options: [(&CStr, &str); 18] = [
             (c"vo", "libmpv"),
             (c"hwdec", "auto-safe"),
             (c"ytdl", "yes"),
@@ -450,14 +454,19 @@ impl Mpv {
             (c"keep-open", "yes"),
             (c"idle", "yes"),
             (c"osc", "no"),
+            // YouTFast renders its own OSD; skip mpv's built-in seek bar.
+            (c"osd-on-seek", "no"),
             (c"input-default-bindings", "no"),
             (c"terminal", "no"),
             // The name PipeWire and PulseAudio show in their mixers.
             (c"audio-client-name", "YouTFast"),
-            // mpv's default demuxer cache: 150 MiB ahead and 50 MiB behind;
+            // Default demuxer cache: up to 60s ahead (refilling below 30s),
+            // capped at 150 MiB ahead and 50 MiB behind;
             // Settings::playback_buffer can switch this to the compact cap.
             (c"demuxer-max-bytes", "150MiB"),
             (c"demuxer-max-back-bytes", "50MiB"),
+            (c"cache-secs", "60"),
+            (c"demuxer-hysteresis-secs", "30"),
             (c"volume", &initial_volume),
         ];
         for (name, value) in options {
@@ -567,6 +576,7 @@ impl Mpv {
             at_end: false,
             audio_only: false,
             pip_open: false,
+            background: false,
             position_polled: false,
             stop_pending: false,
             file_started: false,
@@ -606,12 +616,12 @@ impl Mpv {
     }
 
     /// Opens pre-extracted direct stream URLs without invoking `ytdl_hook`.
-    /// Clears any stale `ytdl_hook` JSON so [`Mpv::ytdl_json`] will not report
+    /// Clears any stale `ytdl_hook` JSON so [`Mpv::take_ytdl_json`] will not report
     /// the previous video's metadata after this load finishes.
     pub fn load_direct(&mut self, spec: &DirectLoad<'_>) -> Result<(), Error> {
         self.current = None;
         self.signed_in = false;
-        let _ = self.command(&["del", "user-data/mpv/ytdl/json-subprocess-result"]);
+        self.clear_ytdl_result();
         let options = direct_load_options(spec);
         self.load_with(spec.primary_url, &options)?;
         self.status.direct_stream = true;
@@ -688,7 +698,7 @@ impl Mpv {
         self.replace(&["stop"])?;
         // Release ytdl_hook's cached extraction JSON (often several megabytes)
         // when no video is open. Missing properties on older mpv builds are harmless.
-        let _ = self.command(&["del", "user-data/mpv/ytdl/json-subprocess-result"]);
+        self.clear_ytdl_result();
         self.stop_pending = true;
         self.status.video_aspect = 0.0;
         // Nothing left for a signed-in retry to reload.
@@ -754,14 +764,22 @@ impl Mpv {
         let vid = if audio_only { "no" } else { "auto" };
         self.set_property("ytdl-format", format)?;
         self.set_property("vid", vid)?;
-        self.set_position_polled(self.audio_only || self.pip_open)
+        self.set_position_polled(self.audio_only || self.pip_open || self.background)
     }
 
     /// Tells mpv whether Picture-in-Picture is open so `time-pos` and
     /// `demuxer-cache-time` are polled instead of waking every change.
     pub fn set_pip_open(&mut self, pip_open: bool) -> Result<(), Error> {
         self.pip_open = pip_open;
-        self.set_position_polled(self.audio_only || self.pip_open)
+        self.set_position_polled(self.audio_only || self.pip_open || self.background)
+    }
+
+    /// Marks this player as resting in the background warm/idle pool so
+    /// `time-pos` and `demuxer-cache-time` do not wake the root viewport.
+    /// Discrete events (such as `Event::Idle`) keep waking normally.
+    pub fn set_background(&mut self, background: bool) -> Result<(), Error> {
+        self.background = background;
+        self.set_position_polled(self.audio_only || self.pip_open || self.background)
     }
 
     /// Switches `time-pos` and `demuxer-cache-time` between being observed
@@ -804,6 +822,20 @@ impl Mpv {
     pub fn set_buffer_limits(&self, ahead: &str, back: &str) -> Result<(), Error> {
         self.set_property("demuxer-max-bytes", ahead)?;
         self.set_property("demuxer-max-back-bytes", back)
+    }
+
+    /// Bounds how many seconds ahead mpv prefetches (`cache-secs`) and the
+    /// remaining-buffer floor before prefetching resumes
+    /// (`demuxer-hysteresis-secs`).
+    pub fn set_cache_window(&self, cache_secs: u32, hysteresis_secs: u32) -> Result<(), Error> {
+        let cache = cache_secs.to_string();
+        let hysteresis = hysteresis_secs.to_string();
+        self.set_property("cache-secs", &cache)?;
+        if let Err(error) = self.set_property("demuxer-hysteresis-secs", &hysteresis) {
+            // Older libmpv releases may lack hysteresis; cache-secs still holds.
+            log::debug!("mpv rejected demuxer-hysteresis-secs: {error}");
+        }
+        Ok(())
     }
 
     /// Bounds the streams of the next video loaded to `resolution` (720 for
@@ -899,16 +931,23 @@ impl Mpv {
         self.cookies_from_browser = browser;
     }
 
-    /// yt-dlp's answer for the current video, as mpv's ytdl hook received
-    /// it: the video's metadata, with every format it offers. Available
-    /// from [`Event::Loaded`] until the video is replaced.
-    pub fn ytdl_json(&self) -> Option<String> {
+    fn clear_ytdl_result(&self) {
+        let _ = self.command(&["del", "user-data/mpv/ytdl/json-subprocess-result"]);
+    }
+
+    /// Take the hook's extraction result once, on its matching `Loaded` event.
+    pub fn take_ytdl_json(&self, load: LoadId) -> Option<String> {
+        if load != self.load_id {
+            return None;
+        }
         if let Some(stdout) = self.get_property("user-data/mpv/ytdl/json-subprocess-result/stdout")
         {
+            self.clear_ytdl_result();
             return Some(unquoted(stdout));
         }
         // Read as a whole, the result is JSON with yt-dlp's output inside.
         let result = self.get_property("user-data/mpv/ytdl/json-subprocess-result")?;
+        self.clear_ytdl_result();
         let result: serde_json::Value = serde_json::from_str(&result).ok()?;
         result.get("stdout")?.as_str().map(str::to_owned)
     }
@@ -1110,7 +1149,7 @@ impl Mpv {
                 _ => {}
             }
         }
-        if self.position_polled && self.playback_events.active {
+        if self.position_polled && !self.background && self.playback_events.active {
             // Also read while paused: a paused seek moves `time-pos`, and
             // nothing else reports it while the property is not observed.
             self.status.position = self.get_double(c"time-pos").unwrap_or(0.0);
@@ -1616,8 +1655,12 @@ mod tests {
         assert!(!player.audio_only());
         player.set_pip_open(true).unwrap();
         assert!(player.position_polled);
+        player.set_background(true).unwrap();
         player.set_pip_open(false).unwrap();
+        assert!(player.position_polled);
+        player.set_background(false).unwrap();
         assert!(!player.position_polled);
+        assert_eq!(player.get_property("osd-on-seek").as_deref(), Some("no"));
         assert_eq!(player.get_flag(c"idle-active"), Some(true));
         assert!(player.get_double(c"volume").is_some());
     }
@@ -1638,7 +1681,12 @@ mod tests {
                 .and_then(|v| v.parse::<u64>().ok()),
             Some(50 * 1024 * 1024),
         );
+        assert_eq!(player.get_double(c"cache-secs"), Some(60.0));
+        if let Some(hysteresis) = player.get_double(c"demuxer-hysteresis-secs") {
+            assert_eq!(hysteresis, 30.0);
+        }
         player.set_buffer_limits("50MiB", "20MiB").unwrap();
+        player.set_cache_window(30, 15).unwrap();
         assert_eq!(
             player
                 .get_property("demuxer-max-bytes")
@@ -1651,6 +1699,10 @@ mod tests {
                 .and_then(|v| v.parse::<u64>().ok()),
             Some(20 * 1024 * 1024),
         );
+        assert_eq!(player.get_double(c"cache-secs"), Some(30.0));
+        if let Some(hysteresis) = player.get_double(c"demuxer-hysteresis-secs") {
+            assert_eq!(hysteresis, 15.0);
+        }
     }
 
     use std::io::{Read, Write};
@@ -1820,6 +1872,55 @@ mod tests {
         assert!(player.status().paused);
     }
 
+    /// Run alone in a fresh test process; sample before reading the property again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "local libmpv extraction-result memory measurement"]
+    fn ytdl_retention_probe() {
+        let _turn = instance_turn();
+        let player = Mpv::new(&egui::Context::default(), 1080, 0.0, Vec::new()).unwrap();
+        let stdout = "user-data/mpv/ytdl/json-subprocess-result/stdout";
+        let json = format!(
+            r#"{{"id":"fixture","description":"{}"}}"#,
+            "x".repeat(4 << 20)
+        );
+        let bytes = json.len();
+        player.set_property(stdout, &json).unwrap();
+        drop(json);
+        let taken = player.take_ytdl_json(player.load_id()).unwrap();
+        assert_eq!(taken.len(), bytes);
+        let start = std::time::Instant::now();
+        let parsed: serde_json::Value = serde_json::from_str(&taken).unwrap();
+        let parse_us = start.elapsed().as_micros();
+        assert_eq!(parsed["id"], "fixture");
+        drop((taken, parsed));
+        let mem = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+        let retained_bytes = player.get_property(stdout).map_or(0, |s| s.len());
+        for field in ["Rss:", "Pss:"] {
+            println!("{}", mem.lines().find(|l| l.starts_with(field)).unwrap());
+        }
+        println!("stdout_bytes={bytes} retained_bytes={retained_bytes} parse_us={parse_us}");
+    }
+
+    #[test]
+    fn ytdl_result_is_consumed_once_and_only_for_its_load() {
+        let _turn = instance_turn();
+        let player = Mpv::new(&egui::Context::default(), 1080, 0.0, Vec::new()).unwrap();
+        let load = player.load_id();
+        for json in [r#"{"id":"first"}"#, r#"{"id":"second"}"#] {
+            player
+                .set_property("user-data/mpv/ytdl/json-subprocess-result/stdout", json)
+                .unwrap();
+            assert!(
+                player
+                    .take_ytdl_json(LoadId(load.0.wrapping_sub(1)))
+                    .is_none()
+            );
+            assert_eq!(player.take_ytdl_json(load).as_deref(), Some(json));
+            assert!(player.take_ytdl_json(load).is_none());
+        }
+    }
+
     #[test]
     fn stop_clears_ytdl_user_data_and_marks_idle() {
         let _turn = instance_turn();
@@ -1831,7 +1932,11 @@ mod tests {
                 r#"{"id":"abc"}"#,
             )
             .unwrap();
-        assert_eq!(player.ytdl_json().as_deref(), Some(r#"{"id":"abc"}"#));
+        assert!(
+            player
+                .get_property("user-data/mpv/ytdl/json-subprocess-result")
+                .is_some()
+        );
 
         player.stop().unwrap();
         let mut reached_idle = false;
@@ -1843,7 +1948,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(reached_idle, "stop did not confirm Event::Idle");
-        assert!(player.ytdl_json().is_none());
+        assert!(
+            player
+                .get_property("user-data/mpv/ytdl/json-subprocess-result")
+                .is_none()
+        );
         assert!(player.status().idle);
     }
 

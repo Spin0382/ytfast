@@ -1922,10 +1922,7 @@ impl App {
             player::caption_languages(&state.settings),
         ) {
             Ok(player) => {
-                let (ahead, back) = state.settings.playback_buffer.limits();
-                if let Err(error) = player.set_buffer_limits(ahead, back) {
-                    log::warn!("could not apply playback buffer limits: {error}");
-                }
+                watch::apply_playback_buffer(&player, state.settings.playback_buffer);
                 let surface = gl_proc_address.clone().map(|get_proc_address| {
                     VideoSurface::new(
                         player.handle(),
@@ -2407,10 +2404,7 @@ impl App {
             Action::SetPlaybackBuffer(buffer) => {
                 self.state.settings.playback_buffer = buffer;
                 if let Some(player) = &self.player {
-                    let (ahead, back) = buffer.limits();
-                    if let Err(error) = player.set_buffer_limits(ahead, back) {
-                        log::warn!("could not set playback buffer limits: {error}");
-                    }
+                    watch::apply_playback_buffer(player, buffer);
                 }
                 self.save_settings();
             }
@@ -3338,14 +3332,17 @@ impl eframe::App for App {
             self.surface.as_ref(),
             &mut actions,
         );
-        if self.state.watching.is_none()
-            && let Some(surface) = &self.surface
-        {
-            surface.release_if_idle(ui);
+        if let Some(surface) = &self.surface {
+            if self.state.audio_only || self.state.player_error.is_some() {
+                surface.discard_picture(ui);
+            } else if self.state.watching.is_none() {
+                surface.release_if_idle(ui);
+            }
         }
         for (kind, slot) in self.warm_pool.slots_mut() {
-            if matches!(kind, SlotKind::Idle) {
-                slot.release_if_idle(ui);
+            match kind {
+                SlotKind::Idle => slot.release_if_idle(ui),
+                SlotKind::Warm(_) => slot.release_target(ui),
             }
         }
         self.theme_transition.paint(ui.ctx());

@@ -127,7 +127,9 @@ A failed retry also ends in the playback error. Bot checks and rate limits
 never trigger the signed-in fallback. `account::ytdl_browser` supplies
 the browser/profile and Linux keyring selection; account cookies are not
 attached to normal extraction. Updating yt-dlp can fix extraction without an
-application release. `ytdlp::ytdl_loaded` reads the hook's extraction JSON.
+application release. On the matching `Loaded` event, the app takes the hook's
+extraction JSON and removes the libmpv property before `ytdlp::ytdl_loaded`
+parses the owned result. Warm players need not retain the raw extraction.
 YouTube refuses a stream with HTTP 403 until its `available_at`; the ytdl hook
 of libmpv 0.42+ waits for it, and `STREAM_OPTIONS` (mpv's `stream-lavf-o`) has
 ffmpeg retry the 403 for up to about 11 seconds on older libmpv
@@ -151,7 +153,7 @@ stateDiagram-v2
 | Player/render invariant | Implementation |
 |---|---|
 | Quality | `mpv::FORMAT` follows the selected quality; Auto is bounded to 1080p |
-| Buffer budget | Standard: 150 MiB ahead / 50 MiB behind; Compact: 50 / 20 MiB, selected by `Settings::playback_buffer` |
+| Buffer budget | Standard: up to 60s ahead (`demuxer-hysteresis-secs=30`), capped at 150 MiB ahead / 50 MiB behind; Compact: up to 30s ahead (`demuxer-hysteresis-secs=15`), capped at 50 / 20 MiB, selected by `Settings::playback_buffer` |
 | Memory reclamation | On Linux/glibc, `memory::configure_allocator` bounds per-thread arenas and `M_MMAP_THRESHOLD` (128 KiB), `Mpv` clears `ytdl_hook` JSON on `stop`, emits `Event::Idle` and calls `malloc_trim(0)` on file end / confirmed idle, and `VideoSurface::release_if_idle` deletes the offscreen FBO and runs a `MPV_RENDER_PARAM_SKIP_RENDERING` render pass on the GL thread after mpv confirms idle so `vo_libmpv` frees its internal video textures |
 | GL lifetime | Create lazily with the GL context current; fast local video loads wait for the first render callback before opening the file; free in `App::on_exit` before mpv; dropping a surface never frees GL objects without a context |
 | Scrolling | Keep the framebuffer at the full video's physical size; restore egui's scissor before blitting |
@@ -159,6 +161,11 @@ stateDiagram-v2
 | Native integration | Pass Wayland/X11 display handles to mpv for hardware-decoding interop; the eframe fork exposes `CreationContext::get_proc_address` |
 | End of video | `keep-open` makes `eof-reached`, not an end-file event, the playback completion signal |
 | Next video | Queue first, then Up next, then related; playlists keep mixed video and Shorts order, while standalone Shorts loop with `loop-file` |
+
+In audio-only mode or with a playback error (including timeout), the root UI
+invalidates the picture and schedules deletion of the active RGBA8 target on
+the GL thread. Neither state implies mpv is idle. Returning to a loaded local
+video re-arms frames without waiting for another file-loaded event.
 
 The Linux/glibc RSS reclamation probe is ignored in the default test suite:
 its absolute memory thresholds depend on the host allocator and environment.
@@ -170,6 +177,11 @@ drawing when the watch page is absent: an undrawn render-API output stalls.
 Closing it pauses playback; desktop Play returns via `App::show_playing`.
 `Settings::scroll_miniplayer` also allows handoff when the inline player scrolls
 completely out of view; returning sets `State::watch_scroll_to_video`.
+When both destinations queue the same surface in one viewport pass, the
+fully clipped callback yields to the visible one before touching mpv or GL.
+Without a visible destination the callback consumes due frames with a timed
+mpv skip, without allocating or drawing a target. On return it redraws the
+retained frame even if paused and the framebuffer size has not changed.
 Pop-out picture-in-picture opens a deferred viewport (requesting always-on-top
 where supported). Wayland compositors can match its `youtfast-pip` app ID.
 Alongside the in-window mini player, `player::pip` uses `eframe`'s `glow` backend;
@@ -359,7 +371,7 @@ sequenceDiagram
 | Image lifetime | `images::remote` forgets undrawn images after one minute; downloads are bounded by `thumbs::DOWNLOADS`, retry with backoff, and cannot recreate forgotten retry entries |
 | Kept thumbnails | `thumbs::cached` answers without waiting for a download turn |
 | Watch details | `App::details_cache`: latest 50 videos, 30-minute lifetime |
-| Inactive video tabs | `VideoTabs<TabSnapshot>` keeps bounded watch-page state (up to 100 comments, replies, SponsorBlock segments, scroll offset, playback position/pause/audio-only/speed) and in-memory-only signed-out direct HTTPS stream URLs (`ytdlp::StreamUrls`, never persisted or logged). Alongside the active player, `App::warm_pool` (`youtfast_logic::warm_pool::WarmPool`) lazily holds up to 2 warm `(Mpv, VideoSurface)` slots (`K = 3` total), paused with a shrunk 24 / 8 MiB demuxer budget for instant switching; older tabs evict via LRU or after a 5-minute idle TTL to idle reclaimed slots (`stop()` + `release_if_idle`) and reload through cached stream URLs with one-shot `yt-dlp` fallback. Account and quality changes evict warm slots, and `App::on_exit` destroys every warm surface with the GL context current before dropping its `Mpv` |
+| Inactive video tabs | `VideoTabs<TabSnapshot>` keeps bounded watch-page state (up to 100 comments, replies, SponsorBlock segments, scroll offset, playback position/pause/audio-only/speed) and in-memory-only signed-out direct HTTPS stream URLs (`ytdlp::StreamUrls`, never persisted or logged). Alongside the active player, `App::warm_pool` (`youtfast_logic::warm_pool::WarmPool`) lazily holds up to 2 warm `(Mpv, VideoSurface)` slots (`K = 3` total), paused with a shrunk 24 / 8 MiB demuxer budget, `time-pos`/`demuxer-cache-time` unobserved (`Mpv::set_background`, keeping discrete events such as `Event::Idle` active), and their offscreen RGBA8 framebuffer deleted on the GL thread (`VideoSurface::release_target`, keeping `RenderContext` alive so promotion redraws immediately even while paused); older tabs evict via LRU or after a 5-minute idle TTL to idle reclaimed slots (`stop()` + `release_if_idle`) and reload through cached stream URLs with one-shot `yt-dlp` fallback. Account and quality changes evict warm slots, and `App::on_exit` destroys every warm surface with the GL context current before dropping its `Mpv` |
 | Channel metadata | `State::channel_info`: handles, counts, bio snippets and verified flags enriched in memory from InnerTube channel/search/header responses; cleared on account changes |
 
 Local address identification waits for a 500 ms pause in sync configuration

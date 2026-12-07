@@ -37,6 +37,9 @@ impl WarmSlot {
             surface.set_viewport(None);
             surface.forget();
         }
+        if let Err(error) = self.player.set_background(true) {
+            log::warn!("mpv: {error}");
+        }
         if let Err(error) = self.player.stop() {
             log::warn!("mpv: {error}");
         }
@@ -49,6 +52,14 @@ impl WarmSlot {
         }
     }
 
+    /// Releases only the offscreen RGBA8 target while the paused player waits
+    /// in the warm pool, keeping `RenderContext` ready for instant promotion.
+    pub(super) fn release_target(&self, ui: &egui::Ui) {
+        if let Some(surface) = &self.surface {
+            surface.release_target(ui);
+        }
+    }
+
     /// Destroys the OpenGL render context before dropping `Mpv` during `on_exit`.
     pub(super) fn destroy(mut self, gl: Option<&glow::Context>) {
         if let (Some(surface), Some(gl)) = (self.surface.take(), gl) {
@@ -58,9 +69,26 @@ impl WarmSlot {
     }
 }
 
-fn prepare_slot_for_warm(player: &Mpv, surface: Option<&VideoSurface>) {
+pub(super) fn apply_playback_buffer(
+    player: &Mpv,
+    buffer: youtfast_storage::settings::PlaybackBuffer,
+) {
+    let (ahead, back) = buffer.limits();
+    if let Err(error) = player.set_buffer_limits(ahead, back) {
+        log::warn!("could not apply playback buffer limits: {error}");
+    }
+    let (cache_secs, hysteresis_secs) = buffer.cache_window();
+    if let Err(error) = player.set_cache_window(cache_secs, hysteresis_secs) {
+        log::warn!("could not apply playback cache window: {error}");
+    }
+}
+
+fn prepare_slot_for_warm(player: &mut Mpv, surface: Option<&VideoSurface>) {
     if let Some(surface) = surface {
         surface.set_viewport(None);
+    }
+    if let Err(error) = player.set_background(true) {
+        log::warn!("mpv: {error}");
     }
     if let Err(error) = player.set_paused(true) {
         log::warn!("mpv: {error}");
@@ -658,11 +686,10 @@ impl App {
         self.playback_tick = now;
         let events = player.poll();
         // yt-dlp's answer is there once a video has loaded.
-        let json = events
-            .iter()
-            .any(|event| matches!(event, mpv::Event::Loaded(_)))
-            .then(|| player.ytdl_json())
-            .flatten();
+        let json = events.iter().find_map(|event| match event {
+            mpv::Event::Loaded(load) => player.take_ytdl_json(*load),
+            _ => None,
+        });
         for event in events {
             match event {
                 mpv::Event::Started => {
@@ -689,7 +716,9 @@ impl App {
                         }
                         self.enable_loaded_captions();
                     }
-                    if let Some(surface) = &self.surface {
+                    if !self.state.audio_only
+                        && let Some(surface) = &self.surface
+                    {
                         surface.allow_frames();
                     }
                 }
@@ -986,10 +1015,10 @@ impl App {
         if warm_hit {
             if can_demote
                 && let Some(playing) = outgoing_id
-                && let Some(outgoing_player) = self.player.take()
+                && let Some(mut outgoing_player) = self.player.take()
             {
                 let outgoing_surface = self.surface.take();
-                prepare_slot_for_warm(&outgoing_player, outgoing_surface.as_ref());
+                prepare_slot_for_warm(&mut outgoing_player, outgoing_surface.as_ref());
                 let outgoing = WarmSlot {
                     player: outgoing_player,
                     surface: outgoing_surface,
@@ -1027,10 +1056,10 @@ impl App {
             }
         } else if can_demote
             && let Some(playing) = outgoing_id
-            && let Some(outgoing_player) = self.player.take()
+            && let Some(mut outgoing_player) = self.player.take()
         {
             let outgoing_surface = self.surface.take();
-            prepare_slot_for_warm(&outgoing_player, outgoing_surface.as_ref());
+            prepare_slot_for_warm(&mut outgoing_player, outgoing_surface.as_ref());
             let outgoing = WarmSlot {
                 player: outgoing_player,
                 surface: outgoing_surface,
@@ -1116,10 +1145,13 @@ impl App {
                 log::warn!("mpv: {error}");
             }
         }
-        if let Some(player) = &mut self.player
-            && let Err(error) = player.set_pip_open(self.state.pip_open)
-        {
-            log::warn!("mpv: {error}");
+        if let Some(player) = &mut self.player {
+            if let Err(error) = player.set_background(false) {
+                log::warn!("mpv: {error}");
+            }
+            if let Err(error) = player.set_pip_open(self.state.pip_open) {
+                log::warn!("mpv: {error}");
+            }
         }
         self.captions_pending = false;
         // A video opened from a link knows only its id; the history may know
@@ -1173,10 +1205,7 @@ impl App {
         self.speed_channel_applied = !video.live && video.channel_id.is_some();
         let looping = self.state.playback_loop || self.state.loops_short(&video);
         if let Some(player) = &mut self.player {
-            let (ahead, back) = self.state.settings.playback_buffer.limits();
-            if let Err(error) = player.set_buffer_limits(ahead, back) {
-                log::warn!("mpv: {error}");
-            }
+            apply_playback_buffer(player, self.state.settings.playback_buffer);
             if let Err(error) = player.set_volume(self.state.settings.volume) {
                 log::warn!("mpv: {error}");
             }
@@ -1598,6 +1627,19 @@ impl App {
         if !self.state.playing_local {
             self.reload_playback(false);
         }
+        if !audio_only {
+            self.resume_loaded_picture();
+        }
+    }
+
+    // Local vid switches (and a refused network reload) have no new Loaded event.
+    fn resume_loaded_picture(&self) {
+        if self.state.player_error.is_none()
+            && self.player.as_ref().is_some_and(Mpv::has_loaded_file)
+            && let Some(surface) = &self.surface
+        {
+            surface.allow_frames();
+        }
     }
 
     /// Bounds the streams from now on, and reloads the video being watched
@@ -1634,6 +1676,9 @@ impl App {
         }
         if !self.state.playing_local {
             self.reload_playback(false);
+        }
+        if was_audio_only {
+            self.resume_loaded_picture();
         }
     }
 
@@ -1730,10 +1775,7 @@ fn new_warm_player(
         settings.volume,
         player::caption_languages(settings),
     )?;
-    let (ahead, back) = settings.playback_buffer.limits();
-    if let Err(error) = player.set_buffer_limits(ahead, back) {
-        log::warn!("mpv: {error}");
-    }
+    apply_playback_buffer(&player, settings.playback_buffer);
     player.set_cookies_from_browser(browser.map(str::to_owned));
     Ok(player)
 }
