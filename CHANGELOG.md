@@ -18,6 +18,12 @@ are the distribution record.
   Removing the active account signs it out immediately, and new accounts
   keep their own keyring identities even after a failed sign-in.
 
+### Security
+
+- Updated `serde_json` to 1.0.157 for [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)
+  and [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650).
+  YouTFast does not enable the `raw_value` feature the affected code needs.
+
 ## [0.13.0] - 2026-12-06
 
 ### Added
