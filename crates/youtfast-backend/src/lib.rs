@@ -2,7 +2,8 @@
 //!
 //! As in Spotifast and ZapFast, the two sides talk only through [`Command`]
 //! (interface to runtime) and [`Event`] (runtime to interface), and every
-//! event wakes the window. Nothing here blocks the interface thread.
+//! event wakes the window. Normal saves run in the background. Account ID
+//! reservations and final saves complete before the interface continues.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -30,6 +31,9 @@ mod protocol;
 mod recommendation_cache;
 mod recommendation_requests;
 mod sync;
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub use protocol::{
     Command, CommentsKey, DeArrowConsent, DownloadControl, DownloadEvent, DownloadJob, Event,
     ForYouRequest, Payload, Request, SignInMethod, Slot, TopicSearchConsent,
@@ -38,19 +42,25 @@ use recommendation_cache::{CandidateKey, RecommendationCache};
 use recommendation_requests::RecommendationRequests;
 pub use youtfast_youtube::backoff::Status as YouTubeRequestStatus;
 
+/// Controlled notice for a failed download cleanup.
+pub const DOWNLOAD_DELETE_ERROR: &str = "Could not delete the downloaded file.";
+
 #[derive(Default)]
 struct SaveGate(std::sync::Mutex<bool>);
 
 impl SaveGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn write(
         &self,
         final_save: bool,
         save: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let mut closed = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut closed = self.lock();
         if *closed {
             return Ok(());
         }
@@ -357,6 +367,24 @@ impl Backend {
         }
     }
 
+    /// Persists the library's new account id before any credential can use it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a write error if the reservation cannot be saved or the library is closed.
+    pub fn save_account_reservation(&self, library: &Library, dirs: &Dirs) -> std::io::Result<()> {
+        let closed = self.library_gate.lock();
+        if *closed {
+            return Err(std::io::Error::other("library is closed"));
+        }
+        library.save(&dirs.library())?;
+        self.library_saves.send_modify(|slot| {
+            slot.save_seq = slot.save_seq.wrapping_add(1);
+            slot.value = Some(library.clone());
+        });
+        Ok(())
+    }
+
     pub fn save_downloads_final(&self, downloads: &Downloads, dirs: &Dirs) {
         if let Err(error) = self
             .downloads_gate
@@ -554,6 +582,17 @@ async fn dearrow_request<T: Send + 'static>(
     tokio::task::spawn_blocking(move || consent.is_current().then(request))
         .await
         .transpose()
+}
+
+async fn remove_account(
+    context: &Context,
+    id: u32,
+    delete_session: impl AsyncFnOnce(u32) -> Result<(), String>,
+) {
+    match delete_session(id).await {
+        Ok(()) => context.send(Event::AccountRemoved(id)),
+        Err(message) => context.send(Event::AccountRemovalFailed(id, message)),
+    }
 }
 
 async fn handle(command: Command, context: Context) {
@@ -880,13 +919,14 @@ async fn handle(command: Command, context: Context) {
             }
         }
         Command::AddAccount { account, method } => {
+            let sessions = Live(context.rp.clone());
             context.send(Event::SigningIn);
             let result = match method {
                 SignInMethod::File(picked) => match picked.await {
                     Some(file) => {
                         let text = String::from_utf8_lossy(&file.read().await).into_owned();
                         match account::cookie_header(&text) {
-                            Ok(cookie) => start_session(&context, cookie, account.id).await,
+                            Ok(cookie) => start_session(&sessions, cookie, account.id).await,
                             Err(error) => Err(error),
                         }
                     }
@@ -899,16 +939,16 @@ async fn handle(command: Command, context: Context) {
                     let AccountSource::Browser(spec) = &account.source else {
                         return;
                     };
-                    session_from_browser(&context, spec, account.id).await
+                    session_from_browser(&sessions, spec, account.id).await
                 }
             };
-            finish_sign_in(&context, account, result);
+            finish_sign_in(&context, &sessions, account, result);
         }
         Command::Switch(account) => {
             // Leave the current session first so the store only ever
             // holds one live one.
             innertube::sign_out(&context.rp).await;
-            restore(&context, &account).await;
+            restore(&context, &Live(context.rp.clone()), &account).await;
         }
         Command::SignOut => {
             innertube::sign_out(&context.rp).await;
@@ -918,11 +958,7 @@ async fn handle(command: Command, context: Context) {
             innertube::sign_out(&context.rp).await;
         }
         Command::RemoveAccount(id) => {
-            if let Err(error) = account::delete_session(id).await {
-                context.send(Event::Notice(format!(
-                    "The account was removed, but its session could not be deleted from the keyring: {error}"
-                )));
-            }
+            remove_account(&context, id, account::delete_session).await;
         }
         Command::SetAlertsEvery(minutes) => {
             // Replace the timer: an abort is safe for a task that only
@@ -1008,17 +1044,15 @@ async fn handle(command: Command, context: Context) {
                 .downloads_cmd
                 .send(downloads::ManagerCommand::CheckTools);
         }
-        Command::DeleteDownloadFile(path) => {
-            if let Err(message) = downloads::delete_files(vec![path]).await {
-                log::warn!("could not delete a downloaded file");
-                context.send(Event::Notice(message.to_owned()));
-            }
+        Command::DeleteDownload { id, files, partial } => {
+            let _ = context
+                .downloads_cmd
+                .send(downloads::ManagerCommand::Delete { id, files, partial });
         }
-        Command::DeleteDownloadFiles(paths) => {
-            if let Err(message) = downloads::delete_files(paths).await {
-                log::warn!("could not delete a downloaded file");
-                context.send(Event::Notice(message.to_owned()));
-            }
+        Command::AcknowledgeDownloadOutcome(id) => {
+            let _ = context
+                .downloads_cmd
+                .send(downloads::ManagerCommand::AcknowledgeOutcome(id));
         }
         Command::ShowInFolder(path) => {
             let result = tokio::task::spawn_blocking(move || downloads::open_in_folder(&path))
@@ -1271,7 +1305,18 @@ async fn writer<T: Clone + Send + Sync + 'static>(
         };
         let path = path.clone();
         let gate = gate.clone();
-        match tokio::task::spawn_blocking(move || gate.write(false, || save(&value, &path))).await {
+        let latest = snapshots.clone();
+        match tokio::task::spawn_blocking(move || {
+            gate.write(false, || {
+                // A synchronous account reservation may already have saved a newer snapshot.
+                if latest.borrow().save_seq == seq {
+                    save(&value, &path)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 log::error!("could not save the {what}: {error}");
@@ -1899,35 +1944,82 @@ async fn load(
     })
 }
 
+/// What signing in reaches outside the backend: YouTube's session, the
+/// credential store and the browsers. [`Live`] is the real one; tests give
+/// their own, so that none of them touches a keyring, a browser or YouTube.
+trait Sessions: Clone + Send + Sync + 'static {
+    fn sign_in(&self, cookie: String) -> impl Future<Output = Result<(), innertube::Error>> + Send;
+    fn sign_out(&self) -> impl Future<Output = ()> + Send;
+    fn load(&self, id: u32) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    fn migrate_legacy(&self) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    fn save(&self, id: u32, cookie: String) -> impl Future<Output = Result<(), String>> + Send;
+    fn browser_cookies(&self, spec: &str) -> impl Future<Output = Result<String, String>> + Send;
+    fn ytdl_browser(&self, spec: &str) -> impl Future<Output = Result<String, String>> + Send;
+}
+
+/// The sessions of the InnerTube client `0`, kept in the system keyring.
+#[derive(Clone)]
+struct Live(innertube::Client);
+
+impl Sessions for Live {
+    async fn sign_in(&self, cookie: String) -> Result<(), innertube::Error> {
+        innertube::sign_in(&self.0, cookie).await
+    }
+
+    async fn sign_out(&self) {
+        innertube::sign_out(&self.0).await;
+    }
+
+    async fn load(&self, id: u32) -> Result<Option<String>, String> {
+        account::load_session(id).await
+    }
+
+    async fn migrate_legacy(&self) -> Result<Option<String>, String> {
+        account::migrate_legacy_session().await
+    }
+
+    async fn save(&self, id: u32, cookie: String) -> Result<(), String> {
+        account::save_session(id, cookie).await
+    }
+
+    async fn browser_cookies(&self, spec: &str) -> Result<String, String> {
+        account::cookies_from_browser(spec).await
+    }
+
+    async fn ytdl_browser(&self, spec: &str) -> Result<String, String> {
+        account::ytdl_browser(spec).await
+    }
+}
+
 /// Checks the session with YouTube, then keeps it in the credential store.
-async fn start_session(context: &Context, cookie: String, id: u32) -> Result<(), String> {
-    start_session_classified(context, cookie, id)
+async fn start_session(sessions: &impl Sessions, cookie: String, id: u32) -> Result<(), String> {
+    start_session_classified(sessions, cookie, id)
         .await
         .map_err(RestoreFailure::message)
 }
 
 async fn start_session_classified(
-    context: &Context,
+    sessions: &impl Sessions,
     cookie: String,
     id: u32,
 ) -> Result<(), RestoreFailure> {
     sign_in(
-        context,
+        sessions,
         cookie.clone(),
         "YouTube did not accept this session. Sign in again on youtube.com and retry.",
     )
     .await?;
-    let result = account::save_session(id, cookie).await;
+    let result = sessions.save(id, cookie).await;
     if result.is_err() {
-        innertube::sign_out(&context.rp).await;
+        sessions.sign_out().await;
     }
     result.map_err(RestoreFailure::Unavailable)
 }
 
 /// Reads a browser's session and starts it as account `id`.
-async fn session_from_browser(context: &Context, spec: &str, id: u32) -> Result<(), String> {
-    let cookie = account::cookies_from_browser(spec).await?;
-    start_session(context, cookie, id).await
+async fn session_from_browser(sessions: &impl Sessions, spec: &str, id: u32) -> Result<(), String> {
+    let cookie = sessions.browser_cookies(spec).await?;
+    start_session(sessions, cookie, id).await
 }
 
 /// Starts using a session; `rejected` is what to say when YouTube does
@@ -1954,20 +2046,29 @@ fn sign_in_failure(error: innertube::Error, rejected: &str) -> RestoreFailure {
     }
 }
 
-async fn sign_in(context: &Context, cookie: String, rejected: &str) -> Result<(), RestoreFailure> {
-    let result = innertube::sign_in(&context.rp, cookie).await;
+async fn sign_in(
+    sessions: &impl Sessions,
+    cookie: String,
+    rejected: &str,
+) -> Result<(), RestoreFailure> {
+    let result = sessions.sign_in(cookie).await;
     if result.is_err() {
-        innertube::sign_out(&context.rp).await;
+        sessions.sign_out().await;
     }
     result.map_err(|error| sign_in_failure(error, rejected))
 }
 
-fn finish_sign_in(context: &Context, account: Account, result: Result<(), String>) {
+fn finish_sign_in(
+    context: &Context,
+    sessions: &impl Sessions,
+    account: Account,
+    result: Result<(), String>,
+) {
     match result {
         Ok(()) => {
             log::info!("signed in");
             context.send(Event::AccountAdded(account.clone()));
-            signed_in(context, &account);
+            signed_in(context, sessions, &account);
         }
         Err(error) => {
             log::warn!("sign-in failed: {error}");
@@ -1978,16 +2079,16 @@ fn finish_sign_in(context: &Context, account: Account, result: Result<(), String
 
 /// Signs in with the kept session. A session from a browser that YouTube
 /// has since rotated is read from the browser again, once.
-async fn restore(context: &Context, account: &Account) {
+async fn restore(context: &Context, sessions: &impl Sessions, account: &Account) {
     // The account older files kept as the single `account` has its
     // session under the unnumbered key; move it on the way in.
     let stored = if account.id == 1 {
-        account::migrate_legacy_session().await
+        sessions.migrate_legacy().await
     } else {
-        account::load_session(account.id).await
+        sessions.load(account.id).await
     };
     let kept = match stored {
-        Ok(Some(cookie)) => sign_in(context, cookie, "Your YouTube session has expired.").await,
+        Ok(Some(cookie)) => sign_in(sessions, cookie, "Your YouTube session has expired.").await,
         Ok(None) => Err(RestoreFailure::Expired(
             "No session is kept on this computer any more.".to_owned(),
         )),
@@ -1995,7 +2096,7 @@ async fn restore(context: &Context, account: &Account) {
     };
     let error = match kept {
         Ok(()) => {
-            signed_in(context, account);
+            signed_in(context, sessions, account);
             return;
         }
         Err(error) => error,
@@ -2004,13 +2105,13 @@ async fn restore(context: &Context, account: &Account) {
         && let AccountSource::Browser(browser) = &account.source
     {
         log::info!("renewing the session");
-        let renewed = match account::cookies_from_browser(browser).await {
-            Ok(cookie) => start_session_classified(context, cookie, account.id).await,
+        let renewed = match sessions.browser_cookies(browser).await {
+            Ok(cookie) => start_session_classified(sessions, cookie, account.id).await,
             Err(error) => Err(RestoreFailure::Unavailable(error)),
         };
         match renewed {
             Ok(()) => {
-                signed_in(context, account);
+                signed_in(context, sessions, account);
                 return;
             }
             Err(RestoreFailure::Unavailable(error)) => {
@@ -2037,14 +2138,15 @@ async fn restore(context: &Context, account: &Account) {
 
 /// Says who signed in; for a browser's account, then finds how yt-dlp
 /// opens that browser, for playback.
-fn signed_in(context: &Context, account: &Account) {
+fn signed_in(context: &Context, sessions: &impl Sessions, account: &Account) {
     context.send(Event::SignedIn(account.id));
     let AccountSource::Browser(spec) = &account.source else {
         return;
     };
-    let (context, spec, id) = (context.clone(), spec.clone(), account.id);
+    let (context, sessions, spec, id) =
+        (context.clone(), sessions.clone(), spec.clone(), account.id);
     tokio::spawn(async move {
-        match account::ytdl_browser(&spec).await {
+        match sessions.ytdl_browser(&spec).await {
             Ok(browser) => context.send(Event::PlaybackCookies {
                 account: id,
                 browser,
@@ -2447,6 +2549,342 @@ mod tests {
             sign_in_failure(Error::HttpStatus(403, "rate limited".into()), "expired"),
             RestoreFailure::Unavailable(_)
         ));
+    }
+
+    /// Sessions that touch no keyring, browser or YouTube. YouTube accepts
+    /// every cookie but `stale` (rejected) and `offline` (unreachable).
+    #[derive(Clone)]
+    struct FakeSessions {
+        kept: Result<Option<String>, String>,
+        browser: Result<String, String>,
+        save: Result<(), String>,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl FakeSessions {
+        fn keeping(kept: Result<Option<&str>, &str>) -> Self {
+            Self {
+                kept: kept
+                    .map(|cookie| cookie.map(str::to_owned))
+                    .map_err(str::to_owned),
+                browser: Err(NO_BROWSER.into()),
+                save: Ok(()),
+                calls: Arc::default(),
+            }
+        }
+
+        fn log(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Sessions for FakeSessions {
+        async fn sign_in(&self, cookie: String) -> Result<(), innertube::Error> {
+            self.log(format!("sign in {cookie}"));
+            match cookie.as_str() {
+                "stale" => Err(innertube::Error::HttpStatus(401, "unauthorized".into())),
+                "offline" => Err(innertube::Error::Http("offline".into())),
+                _ => Ok(()),
+            }
+        }
+
+        async fn sign_out(&self) {
+            self.log("sign out".into());
+        }
+
+        async fn load(&self, id: u32) -> Result<Option<String>, String> {
+            self.log(format!("load {id}"));
+            self.kept.clone()
+        }
+
+        async fn migrate_legacy(&self) -> Result<Option<String>, String> {
+            self.log("migrate".into());
+            self.kept.clone()
+        }
+
+        async fn save(&self, id: u32, cookie: String) -> Result<(), String> {
+            self.log(format!("save {id} {cookie}"));
+            self.save.clone()
+        }
+
+        async fn browser_cookies(&self, spec: &str) -> Result<String, String> {
+            self.log(format!("browser {spec}"));
+            self.browser.clone()
+        }
+
+        async fn ytdl_browser(&self, spec: &str) -> Result<String, String> {
+            self.log(format!("ytdl {spec}"));
+            Ok(format!("{spec}+synthetic-keyring"))
+        }
+    }
+
+    /// Fixed texts that reach the interface unchanged (`safe_error`).
+    const NO_BROWSER: &str = "yt-dlp is not installed for Python, so the browser cannot be read.";
+    const LOCKED: &str = "The system keyring is locked. Unlock it to stay signed in.";
+    /// What every rejected or missing session reads as in the interface.
+    const SIGN_IN_AGAIN: &str = "YouTube needs a valid session. Sign in again.";
+
+    fn file_account(id: u32) -> Account {
+        Account {
+            id,
+            name: "Synthetic".into(),
+            source: AccountSource::File,
+        }
+    }
+
+    fn browser_account(id: u32) -> Account {
+        Account {
+            source: AccountSource::Browser("chromium".into()),
+            ..file_account(id)
+        }
+    }
+
+    fn sent(events: &mpsc::Receiver<(u64, Event)>) -> Vec<Event> {
+        events.try_iter().map(|(_, event)| event).collect()
+    }
+
+    #[tokio::test]
+    async fn restore_signs_in_with_the_kept_session_of_that_account() {
+        let (context, events, _fixture) = test_support::test_context(Library::default());
+        let sessions = FakeSessions::keeping(Ok(Some("kept")));
+        restore(&context, &sessions, &file_account(7)).await;
+        assert!(matches!(sent(&events)[..], [Event::SignedIn(7)]));
+        assert_eq!(sessions.calls(), ["load 7", "sign in kept"]);
+    }
+
+    #[tokio::test]
+    async fn the_first_account_is_restored_through_the_legacy_key_migration() {
+        let (context, events, _fixture) = test_support::test_context(Library::default());
+        let sessions = FakeSessions::keeping(Ok(Some("kept")));
+        restore(&context, &sessions, &file_account(1)).await;
+        assert!(matches!(sent(&events)[..], [Event::SignedIn(1)]));
+        assert_eq!(sessions.calls(), ["migrate", "sign in kept"]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_rejected_session_of_a_file_account_expires_without_renewal() {
+        for (kept, calls) in [
+            (None, &["load 7"][..]),
+            (Some("stale"), &["load 7", "sign in stale", "sign out"][..]),
+        ] {
+            let (context, events, _fixture) = test_support::test_context(Library::default());
+            let sessions = FakeSessions::keeping(Ok(kept));
+            restore(&context, &sessions, &file_account(7)).await;
+            assert!(
+                matches!(&sent(&events)[..], [Event::SessionExpired(text)] if text == SIGN_IN_AGAIN),
+                "{kept:?}"
+            );
+            assert_eq!(sessions.calls(), calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyring_or_network_failure_is_unavailable_and_never_reads_the_browser() {
+        for (kept, calls) in [
+            (Err(LOCKED), &["load 7"][..]),
+            (
+                Ok(Some("offline")),
+                &["load 7", "sign in offline", "sign out"][..],
+            ),
+        ] {
+            let (context, events, _fixture) = test_support::test_context(Library::default());
+            let sessions = FakeSessions::keeping(kept);
+            restore(&context, &sessions, &browser_account(7)).await;
+            assert!(
+                matches!(
+                    &sent(&events)[..],
+                    [Event::SessionUnavailable { id: 7, .. }]
+                ),
+                "{kept:?}"
+            );
+            assert_eq!(sessions.calls(), calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_browser_session_is_read_again_once_kept_and_used_for_playback() {
+        let (context, events, _fixture) = test_support::test_context(Library::default());
+        let mut sessions = FakeSessions::keeping(Ok(Some("stale")));
+        sessions.browser = Ok("fresh".into());
+        restore(&context, &sessions, &browser_account(7)).await;
+        // The playback lookup runs on its own task.
+        let mut got = Vec::new();
+        for _ in 0..500 {
+            got.extend(sent(&events));
+            if got.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            &got[..],
+            [
+                Event::SignedIn(7),
+                Event::PlaybackCookies { account: 7, browser },
+            ] if browser == "chromium+synthetic-keyring"
+        ));
+        assert_eq!(
+            sessions.calls(),
+            [
+                "load 7",
+                "sign in stale",
+                "sign out",
+                "browser chromium",
+                "sign in fresh",
+                "save 7 fresh",
+                "ytdl chromium",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renewed_session_youtube_rejects_expires_and_is_not_kept() {
+        let (context, events, _fixture) = test_support::test_context(Library::default());
+        let mut sessions = FakeSessions::keeping(Ok(Some("stale")));
+        sessions.browser = Ok("stale".into());
+        restore(&context, &sessions, &browser_account(7)).await;
+        assert!(matches!(
+            &sent(&events)[..],
+            [Event::SessionExpired(text)] if text == SIGN_IN_AGAIN
+        ));
+        assert!(!sessions.calls().iter().any(|call| call.starts_with("save")));
+    }
+
+    #[tokio::test]
+    async fn a_renewed_session_the_keyring_cannot_keep_is_signed_out_and_unavailable() {
+        let (context, events, _fixture) = test_support::test_context(Library::default());
+        let mut sessions = FakeSessions::keeping(Ok(Some("stale")));
+        sessions.browser = Ok("fresh".into());
+        sessions.save = Err(LOCKED.into());
+        restore(&context, &sessions, &browser_account(7)).await;
+        assert!(matches!(
+            &sent(&events)[..],
+            [Event::SessionUnavailable { id: 7, error }] if error == LOCKED
+        ));
+        assert_eq!(
+            sessions.calls().last().map(String::as_str),
+            Some("sign out")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_cannot_be_read_leaves_the_session_unavailable() {
+        let (context, events, _fixture) = test_support::test_context(Library::default());
+        let sessions = FakeSessions::keeping(Ok(None));
+        restore(&context, &sessions, &browser_account(7)).await;
+        assert!(matches!(
+            &sent(&events)[..],
+            [Event::SessionUnavailable { id: 7, error }] if error == NO_BROWSER
+        ));
+        assert_eq!(sessions.calls(), ["load 7", "browser chromium"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_is_kept_only_after_youtube_accepts_it() {
+        let sessions = FakeSessions::keeping(Ok(None));
+        assert_eq!(
+            start_session(&sessions, "stale".into(), 7).await,
+            Err(
+                "YouTube did not accept this session. Sign in again on youtube.com and retry."
+                    .into()
+            )
+        );
+        assert_eq!(sessions.calls(), ["sign in stale", "sign out"]);
+
+        let mut sessions = FakeSessions::keeping(Ok(None));
+        sessions.save = Err(LOCKED.into());
+        assert_eq!(
+            start_session(&sessions, "fresh".into(), 7).await,
+            Err(LOCKED.into())
+        );
+        assert_eq!(
+            sessions.calls(),
+            ["sign in fresh", "save 7 fresh", "sign out"]
+        );
+
+        let mut sessions = FakeSessions::keeping(Ok(None));
+        sessions.browser = Ok("fresh".into());
+        assert_eq!(session_from_browser(&sessions, "chromium", 7).await, Ok(()));
+        assert_eq!(
+            sessions.calls(),
+            ["browser chromium", "sign in fresh", "save 7 fresh"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_sign_in_adds_the_account_only_when_it_succeeded() {
+        let (context, events, _fixture) = test_support::test_context(Library::default());
+        let sessions = FakeSessions::keeping(Ok(None));
+        finish_sign_in(&context, &sessions, file_account(7), Ok(()));
+        assert!(matches!(
+            &sent(&events)[..],
+            [Event::AccountAdded(account), Event::SignedIn(7)] if account.id == 7
+        ));
+        finish_sign_in(&context, &sessions, file_account(8), Err(NO_BROWSER.into()));
+        assert!(matches!(
+            &sent(&events)[..],
+            [Event::SignInFailed(text)] if text == NO_BROWSER
+        ));
+        // A file account needs no browser for playback.
+        assert!(sessions.calls().is_empty());
+    }
+
+    #[test]
+    fn a_reserved_id_is_on_disk_before_sign_in_and_rejected_if_the_library_cannot_be_saved() {
+        let (backend, _, mut incoming) = scoped_backend(0);
+        let fixture = test_support::Fixture::new("account-reservation");
+        let dirs = fixture.dirs();
+        let mut library = Library::default();
+        assert_eq!(library.reserve_account_id(), Some(1));
+        std::fs::create_dir_all(dirs.library()).unwrap();
+        assert!(backend.save_account_reservation(&library, &dirs).is_err());
+        assert!(backend.library_saves.borrow().value.is_none());
+        assert!(incoming.try_recv().is_err());
+        std::fs::remove_dir(dirs.library()).unwrap();
+        assert_eq!(library.reserve_account_id(), Some(2));
+        backend.save_account_reservation(&library, &dirs).unwrap();
+        assert_eq!(
+            Library::load(&dirs.library()).unwrap().reserve_account_id(),
+            Some(3)
+        );
+
+        backend.save_final(&library, &Settings::default(), &dirs);
+        assert_eq!(library.reserve_account_id(), Some(3));
+        assert!(backend.save_account_reservation(&library, &dirs).is_err());
+        assert_eq!(
+            Library::load(&dirs.library()).unwrap().reserve_account_id(),
+            Some(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_results_cross_session_epochs_and_keep_their_account_id() {
+        let (mut context, events, _fixture) = test_support::test_context(Library::default());
+        context.epoch = 2;
+        let message = "The system keyring is locked. Unlock it to stay signed in.";
+        remove_account(&context, 4, async |id| {
+            assert_eq!(id, 4);
+            Err(message.into())
+        })
+        .await;
+        remove_account(&context, 4, async |id| {
+            assert_eq!(id, 4);
+            Ok(())
+        })
+        .await;
+
+        let (epoch, failed) = events.try_recv().unwrap();
+        assert!(failed.current(epoch, 3));
+        assert!(matches!(failed, Event::AccountRemovalFailed(4, text) if text == message));
+        let (epoch, removed) = events.try_recv().unwrap();
+        assert!(removed.current(epoch, 3));
+        assert!(matches!(removed, Event::AccountRemoved(4)));
+        assert!(!Event::SignedIn(4).current(epoch, 3));
+        assert!(Command::RemoveAccount(4).ordered());
     }
 
     #[test]

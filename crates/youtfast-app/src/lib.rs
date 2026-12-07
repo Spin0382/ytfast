@@ -33,7 +33,10 @@ use youtfast_youtube::innertube;
 use youtfast_youtube::ytdlp;
 
 pub use action::Action;
-pub use downloads::{DownloadButtonState, DownloadStatus, MAX_BATCH_DOWNLOAD, PendingDownloadAll};
+pub use downloads::{
+    DownloadButtonState, DownloadStatus, MAX_BATCH_DOWNLOAD, PendingClearFinished,
+    PendingDownloadAll,
+};
 pub use selection::Selection;
 pub use watch::failure_message;
 pub use youtfast_backend::YouTubeRequestStatus;
@@ -390,6 +393,9 @@ pub struct State {
     pub downloads: Downloads,
     /// Transient progress and waiting status for active downloads.
     pub download_status: HashMap<String, DownloadStatus>,
+    /// Records retained until the download manager reports the result.
+    pub deleting: HashSet<String>,
+    pub pending_clear_finished: Option<downloads::PendingClearFinished>,
     /// Availability of `yt-dlp` and `ffmpeg` detected on `PATH`.
     pub download_tools: Option<DownloadTools>,
     /// Whether this run already asked the backend to look for the tools.
@@ -523,6 +529,9 @@ pub struct State {
     pub renaming: Option<(u32, String)>,
     /// The account row asking `remove?`.
     pub removing: Option<u32>,
+    /// Accounts awaiting confirmation from the local credential store.
+    pub removing_accounts: HashSet<u32>,
+    pub switching_account: Option<u32>,
     /// Unseen uploads from the last check.
     pub alerts: Vec<Video>,
     /// The rows the Notifications view shows during this visit.
@@ -2052,6 +2061,7 @@ impl App {
         for event in self.backend.poll() {
             self.handle(event);
         }
+        self.state.dismiss_clear_finished_after_navigation();
         self.poll_player();
     }
 
@@ -2136,6 +2146,14 @@ impl App {
             Event::AccountAdded(account) => {
                 self.state.library.accounts.push(account);
                 self.save_library();
+            }
+            Event::AccountRemoved(id) => {
+                if self.state.account_removed(id) {
+                    self.save_library();
+                }
+            }
+            Event::AccountRemovalFailed(id, message) => {
+                self.state.account_removal_failed(id, message);
             }
             Event::SignedIn(id) => self.on_signed_in(id),
             Event::SignInFailed(error) => {
@@ -3069,7 +3087,9 @@ impl App {
             Action::MoveDownload { id, to } => self.move_download(id, to),
             Action::PauseAllDownloads => self.pause_all_downloads(),
             Action::ResumeAllDownloads => self.resume_all_downloads(),
-            Action::ClearFinishedDownloads => self.clear_finished_downloads(),
+            Action::ClearFinishedDownloads => self.state.request_clear_finished_downloads(),
+            Action::ConfirmClearFinishedDownloads => self.clear_finished_downloads(),
+            Action::CancelClearFinishedDownloads => self.state.dismiss_clear_finished_downloads(),
             Action::PlayDownload(id) => self.play_download(&id),
             Action::ShowDownloadInFolder(id) => self.show_download_in_folder(&id),
             Action::OpenDownloadsFolder => self.open_downloads_folder(),
@@ -3087,6 +3107,7 @@ impl App {
             Action::SetDownloadSubtitles(save) => self.set_download_subtitles(save),
             Action::SetDownloadSpeedLimit(limit) => self.set_download_speed_limit(limit),
         }
+        self.state.dismiss_clear_finished_after_navigation();
     }
 
     fn on_update_checked(
@@ -3412,3 +3433,36 @@ mod video_actions;
 mod watch;
 #[cfg(test)]
 mod watch_bench;
+
+#[cfg(test)]
+mod test_support {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(super) struct Fixture(PathBuf);
+
+    impl Fixture {
+        pub(super) fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join(format!(
+                    "app-removal-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed),
+                ));
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        pub(super) fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
