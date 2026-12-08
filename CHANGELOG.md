@@ -8,6 +8,17 @@ are the distribution record.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-08
+
+### Changed
+
+- The player uses less memory and does less work when video is offscreen,
+  in audio-only mode or in an inactive tab. When you return to a paused
+  video, its picture redraws without restarting playback.
+- Playback now buffers up to 60 seconds ahead in Standard mode and 30
+  seconds in Compact mode, subject to the existing memory limits. Skipping
+  away from a video sooner can leave less unused data downloaded.
+
 ### Fixed
 
 - **Delete file** and **Remove** keep the download in the list until all its
@@ -594,7 +605,8 @@ macOS Apple Silicon. Interactive Windows/macOS qualification is still pending.
 These exclusions are scope decisions, not completed features promised for a
 specific next version. See [ROADMAP.md](ROADMAP.md) for follow-up gates.
 
-[Unreleased]: https://github.com/bcosta19/youtfast/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/bcosta19/youtfast/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/bcosta19/youtfast/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/bcosta19/youtfast/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/bcosta19/youtfast/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/bcosta19/youtfast/compare/v0.10.0...v0.11.0
