@@ -80,6 +80,12 @@ metadata/screenshots, lint, runtime tests and submission review. Follow
 [Flathub's submission procedure](https://docs.flathub.org/docs/for-app-authors/submission)
 and its linked requirements/policies at submission time.
 
+The `.Sources` bundle contains the build manifest and its pinned inputs,
+including the upstream Deno and EJS binaries and their matching source
+archives. It does not replace the separate YouTFast source archive or the
+Freedesktop runtime's source distribution. See
+[third-party notices](../THIRD_PARTY_NOTICES.md) for what's included.
+
 ## Arch
 
 See [Arch maintenance](../packaging/arch/README.md) for recipe generation,
