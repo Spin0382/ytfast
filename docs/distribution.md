@@ -97,6 +97,11 @@ configured binary repository.
 
 ## Required clean-machine QA
 
+This checklist defines interactive qualification. A maintainer-approved
+[patch-release exception](../RELEASING.md#platform-review) can defer some
+interactive checks, not the package, source or platform review. An omitted
+check is not a pass.
+
 Record candidate run URL, digest, OS version/architecture and outcome in the
 draft review. Test the extracted/installed artifact, not the build directory.
 Use synthetic data and a new app profile; never inspect a user's browser,

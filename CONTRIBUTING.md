@@ -78,7 +78,7 @@ CI runs automatically on pull requests and pushes to `main`, including
 release. See [Actions policy](docs/actions.md).
 0.x releases target Linux x86_64, Windows x86_64 and macOS Apple Silicon; hosted
 packaging/headless tests do not certify interactive playback, optional accounts
-or clean-machine installation. Complete [platform QA](docs/distribution.md).
+or clean-machine installation. Follow the [platform review](RELEASING.md#platform-review).
 Do not run ignored network tests as part of default CI. Tests must not access
 real credentials, browser data or user-owned library/settings files.
 

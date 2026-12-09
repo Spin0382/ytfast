@@ -8,7 +8,7 @@ are the distribution record.
 
 ## [Unreleased]
 
-## [0.13.1] - 2026-12-08
+## [0.13.1] - 2026-12-09
 
 ### Changed
 

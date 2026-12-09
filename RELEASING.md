@@ -50,13 +50,28 @@ a patch release instead of replacing downloads.
    reuses full CI and builds every candidate on hosted runners without creating
    a release. Download artifacts before their seven-day retention expires.
    See [Actions policy](docs/actions.md).
-5. Inspect all packages and complete [platform QA](docs/distribution.md).
+5. Inspect all packages and complete the platform review below.
    Windows/macOS also need matching native dependency sources, patches, build
    instructions and notices; inventories are not sufficient. If a required
    platform fails, fix it and repeat; do not silently drop it.
 6. After approval, create an annotated tag on the validated commit and push
    that tag. Never move an existing distributed tag. Automatic tag jobs run
    only when public or opted in with `YOUTFAST_AUTOMATIC_CI=true`.
+
+### Platform review
+
+The default is [interactive clean-machine QA](docs/distribution.md#required-clean-machine-qa).
+For a maintenance patch on existing platforms, the maintainer may approve a
+release-specific exception for unavailable interactive environments, provided
+the patch does not add a platform, change an OS baseline or change the
+installation or update path. Record the approval, candidate commit, completed
+checks and untested platforms or workflows in the release PR. Disclose the
+omissions in the release notes; keep the outstanding qualification work open.
+
+An exception does not waive the hosted builds and smoke tests, package and
+checksum inspection, privacy review, corresponding sources and notices, or
+review of the final tag build. Fix any known release-blocking regression;
+never treat automated tests as interactive qualification.
 
 For a future authorized tag operation, with the validated commit selected:
 
@@ -77,7 +92,7 @@ Review the **tag build's** artifacts again: they are rebuilt, not the same bytes
 as an earlier dry run. Review the matching native source archives and
 notices produced by the platform collectors. If attachments need correction,
 recompute `checksums.txt` to cover the final inventory and verify it. Keep the
-draft unpublished while any privacy, source or platform gate is pending.
+draft unpublished while any required privacy, source or platform review is pending.
 Collectors fail on missing or mismatched source identities. A successful
 collection still requires a license/build review; do not treat it as a legal
 completeness certification.
