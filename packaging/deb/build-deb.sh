@@ -11,7 +11,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN="${BIN:-$ROOT/target/release/youtfast}"
-VERSION="${VERSION:-0.8.0+h264.1-1}"
+VERSION="${VERSION:-0.13.1+h264.1-1}"
 PKG="youtfast"
 ARCH="amd64"
 OUT="${OUT:-$ROOT/dist}"

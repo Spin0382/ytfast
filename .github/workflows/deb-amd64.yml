@@ -32,7 +32,7 @@ jobs:
       # codegen this machine actually wants and makes the build portable to
       # the runner.
       RUSTFLAGS: '-C target-cpu=bdver2 -C target-feature=-xop,-fma4,-tbm'
-      DEB_VERSION: '0.8.0+h264.1-1'
+      DEB_VERSION: '0.13.1+h264.1-1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
